@@ -96,6 +96,9 @@ Status DnsTlsSocket::tcpConnect() {
         LOG(WARNING) << "Failed to set TCP_MAXSEG, errno=" << err;
     }
 
+    // Yasvara: disable Nagle so A + AAAA queries do not stall by 1 RTT on AOSP DoT fallback.
+    enableSockopt(mSslFd.get(), SOL_TCP, TCP_NODELAY).ignoreError();
+
     const Status tfo = enableSockopt(mSslFd.get(), SOL_TCP, TCP_FASTOPEN_CONNECT);
     if (!isOk(tfo) && tfo.code() != ENOPROTOOPT) {
         LOG(WARNING) << "Failed to enable TFO: " << tfo.msg();

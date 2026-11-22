@@ -29,6 +29,7 @@
 
 #include "Dns64Configuration.h"
 #include "DnsResolver.h"
+#include "SaringDnsOps.h"
 #include "DnsTlsDispatcher.h"
 #include "PrivateDnsConfiguration.h"
 #include "ResolverEventReporter.h"
@@ -175,6 +176,7 @@ void ResolverController::destroyNetworkCache(unsigned netId) {
                                      event.network_type(), event.private_dns_modes(), bytesField);
 
     resolv_delete_cache_for_net(netId);
+    if (gSaringDnsOps != nullptr) gSaringDnsOps->flush_net(netId);
     mDns64Configuration->stopPrefixDiscovery(netId);
     privateDnsConfiguration.clear(netId);
 
@@ -190,6 +192,7 @@ int ResolverController::createNetworkCache(unsigned netId) {
 
 int ResolverController::flushNetworkCache(unsigned netId) {
     LOG(VERBOSE) << __func__ << ": netId = " << netId;
+    if (gSaringDnsOps != nullptr) gSaringDnsOps->flush_net(netId);
     return resolv_flush_cache_for_net(netId);
 }
 

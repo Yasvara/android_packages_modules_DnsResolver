@@ -108,6 +108,7 @@
 #include "DnsTlsTransport.h"
 #include "Experiments.h"
 #include "PrivateDnsConfiguration.h"
+#include "SaringDnsOps.h"
 #include "netd_resolv/resolv.h"
 #include "private/android_filesystem_config.h"
 
@@ -503,6 +504,15 @@ int res_nsend(ResState* statp, span<const uint8_t> msg, span<uint8_t> ans, int* 
         }
     }
 
+    // Yasvara: Rust Saring engine (filter, SafeSearch, Serve-Stale cache, coalesced DoT).
+    // Runs before NET_CONTEXT_FLAG_USE_LOCAL_NAMESERVERS so tethered devices are covered too.
+    if (!isMdnsResolution(statp->flags) && android::net::gSaringDnsOps != nullptr) {
+        const ssize_t sn = android::net::gSaringDnsOps->resolve(
+                statp->netid, statp->mark, statp->uid, flags, msg.data(), msg.size(), ans.data(),
+                ans.size(), rcode);
+        if (sn >= 0) return static_cast<int>(sn);
+    }
+
     int anslen = 0;
     Stopwatch cacheStopwatch;
     ResolvCacheStatus cache_status = resolv_cache_lookup(statp->netid, msg, ans, &anslen, flags);
@@ -710,6 +720,13 @@ int res_nsend(ResState* statp, span<const uint8_t> msg, span<uint8_t> ans, int* 
 
             LOG(DEBUG) << __func__ << ": got answer:";
             res_pquery(ans.first(resplen));
+
+            // Yasvara: reject ISP sinkholes / TTL=0 / spoofed SafeSearch VIP and retry over DoT.
+            if (!isMdnsResolution(statp->flags) && android::net::gSaringDnsOps != nullptr) {
+                resplen = static_cast<int>(android::net::gSaringDnsOps->inspect_answer(
+                        statp->netid, statp->mark, msg.data(), msg.size(), ans.data(),
+                        static_cast<size_t>(resplen), ans.size(), rcode));
+            }
 
             if (cache_status == RESOLV_CACHE_NOTFOUND) {
                 resolv_cache_add(statp->netid, msg, std::span(ans.data(), resplen));

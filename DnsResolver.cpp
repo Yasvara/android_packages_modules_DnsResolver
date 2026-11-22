@@ -20,10 +20,13 @@
 
 #include <android-base/logging.h>
 
+#include <unistd.h>
+
 #include "DnsProxyListener.h"
 #include "DnsResolverService.h"
 #include "DnsTlsDispatcher.h"
 #include "PrivateDnsConfiguration.h"
+#include "SaringDnsOps.h"
 #include "netd_resolv/resolv.h"
 #include "res_debug.h"
 #include "util.h"
@@ -42,6 +45,19 @@ bool resolv_init(const ResolverNetdCallbacks* callbacks) {
     gResNetdCallbacks.log = callbacks->log;
     gResNetdCallbacks.tagSocket = callbacks->tagSocket;
     gResNetdCallbacks.evaluate_domain_name = callbacks->evaluate_domain_name;
+    // Yasvara: one-shot handshake to claim SaringDnsOps from netd without ABI changes.
+    if (gResNetdCallbacks.evaluate_domain_name) {
+        android_net_context magic{};
+        magic.app_netid = android::net::kSaringOpsMagic;
+        magic.uid = android::net::kSaringOpsMagic;
+        magic.pid = getpid();
+        const void* ops = nullptr;
+        if (gResNetdCallbacks.evaluate_domain_name(magic, reinterpret_cast<const char*>(&ops)) &&
+            ops != nullptr) {
+            const auto* candidate = static_cast<const android::net::SaringDnsOps*>(ops);
+            if (candidate->version == 1) android::net::gSaringDnsOps = candidate;
+        }
+    }
     // if any more fields are added they will need to be copied within api checks
     android::net::gDnsResolv = android::net::DnsResolver::getInstance();
     return android::net::gDnsResolv->start();
@@ -65,6 +81,7 @@ bool verifyCallbacks() {
 
 DnsResolver* gDnsResolv = nullptr;
 ResolverNetdCallbacks gResNetdCallbacks;
+const SaringDnsOps* gSaringDnsOps = nullptr;
 
 DnsResolver* DnsResolver::getInstance() {
     // Instantiated on first use.

@@ -228,6 +228,25 @@ static bool have_global_ipv6_connectivity(unsigned mark, uid_t uid) {
                           /*allow_v6_linklocal=*/false) == 1;
 }
 
+static bool have_saring_nat64_connectivity(const char* name, unsigned mark, uid_t uid) {
+    if (name == nullptr) return false;
+    const uint32_t app_id = static_cast<uint32_t>(uid) % 100000u;
+    if (app_id != 0 && app_id < 10000u) return false;
+    if (strcasecmp(name, "www.google.com") != 0 && strcasecmp(name, "google.com") != 0 &&
+        strcasecmp(name, "www.google.co.id") != 0 && strcasecmp(name, "google.co.id") != 0) {
+        return false;
+    }
+    static const struct sockaddr_in6 sin6_nat64 = {
+            .sin6_family = AF_INET6,
+            .sin6_addr.s6_addr = {// 2a01:4f9:c010:3f02:64::8efb:9677
+                                  0x2a, 0x01, 0x04, 0xf9, 0xc0, 0x10, 0x3f, 0x02,
+                                  0x00, 0x64, 0x00, 0x00, 0x8e, 0xfb, 0x96, 0x77}};
+    sockaddr_union addr = {.sin6 = sin6_nat64};
+    sockaddr_storage sa;
+    return _find_src_addr(&addr.sa, (struct sockaddr*)&sa, mark, uid,
+                          /*allow_v6_linklocal=*/false) == 1;
+}
+
 static bool have_local_ipv6_connectivity(unsigned mark, uid_t uid, int netid) {
     // IPv6 link-local addresses require a scope identifier to be correctly defined. This forces us
     // to loop through all interfaces included within |netid|.
@@ -1373,6 +1392,8 @@ static int dns_getaddrinfo(const char* name, const addrinfo* pai,
             // system". However, bionic doesn't currently support getifaddrs, so checking for
             // connectivity is the next best thing.
             query_ipv6 = have_global_ipv6_connectivity(netcontext->app_mark, netcontext->uid) ||
+                         have_saring_nat64_connectivity(name, netcontext->app_mark,
+                                                        netcontext->uid) ||
                          (is_mdns && have_local_ipv6_connectivity(netcontext->app_mark,
                                                                   netcontext->uid, res.netid));
             query_ipv4 = have_ipv4_connectivity(netcontext->app_mark, netcontext->uid);
@@ -1575,7 +1596,8 @@ static bool files_getaddrinfo(const size_t netid, const char* name, const addrin
 
 namespace {
 
-constexpr int SLEEP_TIME_MS = 2;
+// Yasvara: zero delay so parallel A + AAAA enter Rust's coalesced DoT frame together.
+constexpr int SLEEP_TIME_MS = 0;
 
 int getHerrnoFromRcode(int rcode) {
     switch (rcode) {
