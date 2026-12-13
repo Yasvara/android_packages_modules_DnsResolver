@@ -41,6 +41,8 @@ cc_library_headers {
 cc_library_headers {
     name: "libnetd_resolv_internal_headers",
     export_include_dirs: ["."],
+    header_libs: ["libdns_doh_headers"],
+    export_header_lib_headers: ["libdns_doh_headers"],
 }
 
 cc_library_headers {
@@ -53,12 +55,13 @@ cc_library_headers {
     ],
 }
 
-dnsresolver_aidl_interface_lateststable_version = "V17"
+dnsresolver_aidl_interface_lateststable_version = "V18"
 
 cc_library_static {
     name: "dnsresolver_aidl_interface-lateststable-ndk",
     whole_static_libs: [
         "dnsresolver_aidl_interface-" + dnsresolver_aidl_interface_lateststable_version + "-ndk",
+        "dnsresolver_unstable_aidl_interface-ndk",
     ],
     apex_available: ["com.android.tethering"],
     min_sdk_version: "apex_inherit",
@@ -165,10 +168,34 @@ aidl_interface {
             version: "17",
             imports: ["netd_event_listener_interface-V1"],
         },
+        {
+            version: "18",
+            imports: ["netd_event_listener_interface-V1"],
+        },
 
     ],
     frozen: true,
 
+}
+
+aidl_interface {
+    name: "dnsresolver_unstable_aidl_interface",
+    unstable: true,
+    local_include_dir: "binder",
+    srcs: [
+        "binder/android/net/resolv/unstable/**/*.aidl",
+    ],
+    backend: {
+        java: {
+            apex_available: ["com.android.tethering"],
+            min_sdk_version: "31",
+        },
+        ndk: {
+            gen_log: true,
+            apex_available: ["com.android.tethering"],
+            min_sdk_version: "31",
+        },
+    },
 }
 
 filegroup {
@@ -278,6 +305,7 @@ cc_library {
         "DnsProxy.cpp",
         "DnsResolver.cpp",
         "DnsResolverService.cpp",
+        "DnsResolverUnstableService.cpp",
         "DnsStats.cpp",
         "DnsTlsDispatcher.cpp",
         "DnsTlsQueryMap.cpp",
@@ -289,12 +317,12 @@ cc_library {
         "PrivateDnsConfiguration.cpp",
         "ResolverController.cpp",
         "ResolverEventReporter.cpp",
-        "rust/src/dns_proxy/net_context_client.cpp",
     ],
     stl: "libc++",
     // Link most things statically to minimize our dependence on system ABIs.
     static_libs: [
         "dnsresolver_aidl_interface-lateststable-ndk",
+        "libdns_doh",
         "libdns_helper",
         "libmodules-utils-build",
         "libprotobuf-cpp-lite",
@@ -412,7 +440,9 @@ filegroup {
 filegroup {
     name: "resolv_unit_test_files",
     srcs: [
+        "DnsProxy.cpp",
         "DnsQueryLogTest.cpp",
+        "DnsResolverServiceTest.cpp",
         "DnsStatsTest.cpp",
         "ExperimentsTest.cpp",
         "OperationLimiterTest.cpp",

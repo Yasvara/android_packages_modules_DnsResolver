@@ -58,6 +58,9 @@ static const IPAddress V4ADDR2 = IPAddress::forString("192.0.2.2");
 static const IPAddress V6ADDR1 = IPAddress::forString("2001:db8::1");
 static const IPAddress V6ADDR2 = IPAddress::forString("2001:db8::2");
 
+constexpr unsigned NETID = 100;
+constexpr unsigned MARK = 123;
+
 // BaseTest just provides constants that are useful for the tests.
 class BaseTest : public NetNativeTestBase {
   protected:
@@ -75,7 +78,8 @@ class BaseTest : public NetNativeTestBase {
         NetNativeTestBase::TearDown();
     }
 
-    DnsTlsServer SERVER1{V4ADDR1};
+    DnsTlsServer SERVER1{V4ADDR1, NETID, 1};
+    DnsTlsServer SERVER2{V4ADDR1, NETID, 2};
 };
 
 bytevec make_query(uint16_t id, size_t size) {
@@ -90,8 +94,6 @@ bytevec make_query(uint16_t id, size_t size) {
 }
 
 // Query constants
-const unsigned NETID = 123;
-const unsigned MARK = 123;
 const uint16_t ID = 52;
 const uint16_t SIZE = 22;
 const bytevec QUERY = make_query(ID, SIZE);
@@ -676,8 +678,8 @@ TEST_F(DispatcherTest, Query) {
 
     auto factory = std::make_unique<FakeSocketFactory<FakeSocketEcho>>();
     DnsTlsDispatcher dispatcher(std::move(factory));
-    auto r = dispatcher.query(SERVER1, NETID, MARK, makeSlice(QUERY), makeSlice(ans), &resplen,
-                              &connectTriggered);
+    auto r = dispatcher.query(SERVER1, MARK, makeSlice(QUERY),
+                              makeSlice(ans), &resplen, &connectTriggered);
 
     EXPECT_EQ(DnsTlsTransport::Response::success, r);
     EXPECT_EQ(int(QUERY.size()), resplen);
@@ -686,10 +688,35 @@ TEST_F(DispatcherTest, Query) {
     EXPECT_EQ(QUERY, ans);
 
     // Expect to reuse the connection.
-    r = dispatcher.query(SERVER1, NETID, MARK, makeSlice(QUERY), makeSlice(ans), &resplen,
-                         &connectTriggered);
+    r = dispatcher.query(SERVER1, MARK, makeSlice(QUERY), makeSlice(ans),
+                         &resplen, &connectTriggered);
     EXPECT_EQ(DnsTlsTransport::Response::success, r);
     EXPECT_FALSE(connectTriggered);
+}
+
+
+TEST_F(DispatcherTest, QueryWithMultiConfigConnection) {
+    bytevec ans(4096);
+    int resplen = 0;
+    bool connectTriggered = false;
+
+    auto factory = std::make_unique<FakeSocketFactory<FakeSocketEcho>>();
+    DnsTlsDispatcher dispatcher(std::move(factory));
+    auto r = dispatcher.query(SERVER1, MARK, makeSlice(QUERY),
+                              makeSlice(ans), &resplen, &connectTriggered);
+
+    EXPECT_EQ(DnsTlsTransport::Response::success, r);
+    EXPECT_EQ(int(QUERY.size()), resplen);
+    EXPECT_TRUE(connectTriggered);
+    ans.resize(resplen);
+    EXPECT_EQ(QUERY, ans);
+
+    // Query on server 2 with same server and mark but different config ID: should trigger a
+    // separate connection.
+    r = dispatcher.query(SERVER2, MARK, makeSlice(QUERY), makeSlice(ans), &resplen,
+                         &connectTriggered);
+    EXPECT_EQ(DnsTlsTransport::Response::success, r);
+    EXPECT_TRUE(connectTriggered);
 }
 
 TEST_F(DispatcherTest, AnswerTooLarge) {
@@ -699,8 +726,8 @@ TEST_F(DispatcherTest, AnswerTooLarge) {
 
     auto factory = std::make_unique<FakeSocketFactory<FakeSocketEcho>>();
     DnsTlsDispatcher dispatcher(std::move(factory));
-    auto r = dispatcher.query(SERVER1, NETID, MARK, makeSlice(QUERY), makeSlice(ans), &resplen,
-                              &connectTriggered);
+    auto r = dispatcher.query(SERVER1, MARK, makeSlice(QUERY),
+                              makeSlice(ans), &resplen, &connectTriggered);
 
     EXPECT_EQ(DnsTlsTransport::Response::limit_error, r);
     EXPECT_TRUE(connectTriggered);
@@ -735,10 +762,10 @@ TEST_F(DispatcherTest, Dispatching) {
     // Populate a vector of two servers and two socket marks, four combinations
     // in total.
     std::vector<std::pair<unsigned, DnsTlsServer>> keys;
-    keys.emplace_back(MARK, SERVER1);
-    keys.emplace_back(MARK + 1, SERVER1);
-    keys.emplace_back(MARK, V4ADDR2);
-    keys.emplace_back(MARK + 1, V4ADDR2);
+    keys.emplace_back(MARK, DnsTlsServer(V4ADDR1, NETID, 1));
+    keys.emplace_back(MARK + 1, DnsTlsServer(V4ADDR1, NETID + 1, 1));
+    keys.emplace_back(MARK, DnsTlsServer(V4ADDR2, NETID, 1));
+    keys.emplace_back(MARK + 1, DnsTlsServer(V4ADDR2, NETID + 1, 1));
 
     // Do several queries on each server.  They should all succeed.
     std::vector<std::thread> threads;
@@ -750,10 +777,9 @@ TEST_F(DispatcherTest, Dispatching) {
             int resplen = 0;
             bool connectTriggered = false;
             unsigned mark = key.first;
-            unsigned netId = key.first;
             const DnsTlsServer& server = key.second;
-            auto r = dispatcher->query(server, netId, mark, makeSlice(q), makeSlice(ans), &resplen,
-                                       &connectTriggered);
+            auto r = dispatcher->query(server, mark, makeSlice(q),
+                                       makeSlice(ans), &resplen, &connectTriggered);
             EXPECT_EQ(DnsTlsTransport::Response::success, r);
             EXPECT_EQ(int(q.size()), resplen);
             ans.resize(resplen);
@@ -803,6 +829,20 @@ void checkEqual(const DnsTlsServer& s1, const DnsTlsServer& s2) {
 }
 
 class ServerTest : public BaseTest {};
+
+TEST_F(ServerTest, NetId) {
+    DnsTlsServer s1(V4ADDR1, 100, 1);
+    DnsTlsServer s2(V4ADDR1, 101, 1);
+    checkUnequal(s1, s2);
+    EXPECT_TRUE(isAddressEqual(s1, s2));
+}
+
+TEST_F(ServerTest, ConfigId) {
+    DnsTlsServer s1(V4ADDR1, 100, 1);
+    DnsTlsServer s2(V4ADDR1, 100, 2);
+    checkUnequal(s1, s2);
+    EXPECT_TRUE(isAddressEqual(s1, s2));
+}
 
 TEST_F(ServerTest, IPv4) {
     checkUnequal(DnsTlsServer(V4ADDR1), DnsTlsServer(V4ADDR2));
@@ -998,8 +1038,11 @@ class DnsTlsSocketTest : public NetNativeTestBase {
         MOCK_METHOD(void, onResponse, (std::vector<uint8_t>), (override));
     };
 
-    std::unique_ptr<DnsTlsSocket> makeDnsTlsSocket(IDnsTlsSocketObserver* observer) {
-        return std::make_unique<DnsTlsSocket>(this->server, MARK, observer, &this->cache);
+    std::unique_ptr<DnsTlsSocket> makeDnsTlsSocket(
+            IDnsTlsSocketObserver* observer,
+            std::chrono::seconds idleTimeout = DnsTlsSocket::kIdleTimeout) {
+        return std::make_unique<DnsTlsSocket>(this->server, MARK, observer, &this->cache,
+                                              idleTimeout);
     }
 
     void enableAsyncHandshake(const std::unique_ptr<DnsTlsSocket>& socket) {
@@ -1100,6 +1143,82 @@ TEST_F(DnsTlsSocketTest, ShutdownSignal) {
     EXPECT_TRUE(socket->query(1, makeSlice(QUERY)));
     EXPECT_TRUE(socket->query(2, makeSlice(QUERY)));
     triggerShutdown("Shutdown handshake w/ query requests");
+}
+
+TEST_F(DnsTlsSocketTest, ShutdownSignalDuringRead) {
+    tls.setSendPartialResponseForTesting(true);
+    ASSERT_TRUE(tls.startServer());
+
+    MockDnsTlsSocketObserver observer;
+    auto socket = makeDnsTlsSocket(&observer);
+
+    EXPECT_TRUE(socket->initialize());
+    EXPECT_TRUE(socket->startHandshake());
+
+    // Send a query. Server sends 2-byte length header and stalls.
+    EXPECT_TRUE(socket->query(1, makeSlice(QUERY)));
+    EXPECT_TRUE(tls.waitForQueries(1));
+
+    auto before = std::chrono::steady_clock::now();
+    EXPECT_CALL(observer, onClosed);
+    socket.reset();
+    auto after = std::chrono::steady_clock::now();
+    auto delay = after - before;
+    LOG(INFO) << "Shutdown took " << delay / std::chrono::nanoseconds{1} << "ns";
+    EXPECT_LT(delay, std::chrono::seconds{1});
+}
+
+TEST_F(DnsTlsSocketTest, ReadTimeout) {
+    tls.setSendPartialResponseForTesting(true);
+    ASSERT_TRUE(tls.startServer());
+
+    MockDnsTlsSocketObserver observer;
+    auto socket = makeDnsTlsSocket(&observer, std::chrono::seconds(2));
+
+    EXPECT_TRUE(socket->initialize());
+    EXPECT_TRUE(socket->startHandshake());
+
+    // Send a query. Server sends 2-byte length header and stalls.
+    EXPECT_TRUE(socket->query(1, makeSlice(QUERY)));
+    EXPECT_TRUE(tls.waitForQueries(1));
+
+    // The read thread will block in sslRead with a 2-second timeout.
+    // It should timeout and call onClosed().
+    EXPECT_CALL(observer, onClosed).Times(1);
+
+    // Wait for the timeout to trigger.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+}
+
+TEST_F(DnsTlsSocketTest, WriteTimeout) {
+    tls.setSendPartialResponseForTesting(true);
+    ASSERT_TRUE(tls.startServer());
+
+    MockDnsTlsSocketObserver observer;
+    auto socket = makeDnsTlsSocket(&observer, std::chrono::seconds(2));
+
+    EXPECT_TRUE(socket->initialize());
+    EXPECT_TRUE(socket->startHandshake());
+
+    // Send a query. Server sends 2-byte length header and stalls (stops reading).
+    EXPECT_TRUE(socket->query(1, makeSlice(QUERY)));
+    EXPECT_TRUE(tls.waitForQueries(1));
+
+    // Send queries until the socket blocks on write.
+    std::vector<uint8_t> largeQuery(60000, 0);
+
+    // Since sslWrite has a 2-second timeout now, it should timeout and call onClosed().
+    EXPECT_CALL(observer, onClosed).Times(1);
+
+    // Keep sending queries in a loop until it blocks or times out.
+    for (int i = 2; i < 20; ++i) {
+        if (!socket->query(i, makeSlice(largeQuery))) {
+            break;
+        }
+    }
+
+    // Wait for the timeout to trigger.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
 }
 
 } // end of namespace net

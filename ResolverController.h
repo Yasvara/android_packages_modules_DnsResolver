@@ -17,16 +17,13 @@
 #ifndef _RESOLVER_CONTROLLER_H_
 #define _RESOLVER_CONTROLLER_H_
 
-#include <list>
-#include <set>
 #include <vector>
 
 #include <aidl/android/net/ResolverParamsParcel.h>
+#include <aidl/android/net/resolv/unstable/QueryParamsAssignmentParcel.h>
 #include "Dns64Configuration.h"
 #include "DnsProxy.h"
-#include "netd_resolv/resolv.h"
 #include "netdutils/DumpWriter.h"
-#include "netdutils/Lazy.h"
 
 struct res_params;
 
@@ -45,6 +42,11 @@ class ResolverController {
     // Binder specific functions, which convert between the ResolverParamsParcel and the
     // actual data structures.
     int setResolverConfiguration(const aidl::android::net::ResolverParamsParcel& resolverParams);
+
+    int setQueryParamsAssignmentsForNetwork(
+            int32_t netId,
+            const std::vector<aidl::android::net::resolv::unstable::QueryParamsAssignmentParcel>&
+                    queryParamsAssignments);
 
     int getResolverInfo(int32_t netId, std::vector<std::string>* servers,
                         std::vector<std::string>* domains, std::vector<std::string>* tlsServers,
@@ -65,6 +67,15 @@ class ResolverController {
     // Return the current NAT64 prefix network, regardless of how it was discovered.
     int getPrefix64(unsigned netId, netdutils::IPPrefix* prefix);
 
+    // Attempt to start the proxy server, potentially binding to port 53.
+    int enableProxy();
+
+    // Stop the proxy server, ensuring that it's unbound from port 53.
+    int disableProxyForTest();
+
+    // Returns true if enableProxy() has been called, and disableProxyForTest() has not been called.
+    bool isProxyEnabled() const;
+
     // Configure forwarding of dns packets from downstream ifindex to upstream {netid, uid}.
     int configureDnsForwarding(uint32_t ifindex, uint32_t netid, uint32_t uid);
 
@@ -75,7 +86,7 @@ class ResolverController {
 
   private:
     std::shared_ptr<Dns64Configuration> mDns64Configuration;
-    netdutils::Lazy<dns_proxy_ffi::DnsProxy> mDnsProxy;
+    dns_proxy_ffi::DnsProxy mDnsProxy;
 };
 }  // namespace net
 }  // namespace android

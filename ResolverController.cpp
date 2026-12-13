@@ -31,12 +31,12 @@
 #include "DnsResolver.h"
 #include "SaringDnsOps.h"
 #include "DnsTlsDispatcher.h"
+#include "PrivateDnsCommon.h"
 #include "PrivateDnsConfiguration.h"
 #include "ResolverEventReporter.h"
 #include "ResolverStats.h"
 #include "resolv_cache.h"
 #include "stats.h"
-#include "util.h"
 
 using aidl::android::net::IDnsResolver;
 using aidl::android::net::ResolverParamsParcel;
@@ -70,8 +70,11 @@ void sendNat64PrefixEvent(const Dns64Configuration::Nat64PrefixInfo& args) {
     const Nat64PrefixEventParcel nat64PrefixEvent = {
             .netId = static_cast<int32_t>(args.netId),
             .prefixOperation =
-                    args.added ? IDnsResolverUnsolicitedEventListener::PREFIX_OPERATION_ADDED
-                               : IDnsResolverUnsolicitedEventListener::PREFIX_OPERATION_REMOVED,
+                    args.added
+                            ? static_cast<int32_t>(
+                                      IDnsResolverUnsolicitedEventListener::PREFIX_OPERATION_ADDED)
+                            : static_cast<int32_t>(IDnsResolverUnsolicitedEventListener::
+                                                           PREFIX_OPERATION_REMOVED),
             .prefixAddress = args.prefixString,
             .prefixLength = args.prefixLength,
     };
@@ -83,16 +86,22 @@ void sendNat64PrefixEvent(const Dns64Configuration::Nat64PrefixInfo& args) {
 int getDnsInfo(unsigned netId, std::vector<std::string>* servers, std::vector<std::string>* domains,
                res_params* params, std::vector<android::net::ResolverStats>* stats,
                std::vector<std::string>* interfaceNames, int* wait_for_pending_req_timeout_count) {
-    static_assert(ResolverStats::STATS_SUCCESSES == IDnsResolver::RESOLVER_STATS_SUCCESSES &&
-                          ResolverStats::STATS_ERRORS == IDnsResolver::RESOLVER_STATS_ERRORS &&
-                          ResolverStats::STATS_TIMEOUTS == IDnsResolver::RESOLVER_STATS_TIMEOUTS &&
-                          ResolverStats::STATS_INTERNAL_ERRORS ==
+    static_assert(static_cast<int32_t>(ResolverStats::STATS_SUCCESSES) ==
+                                  IDnsResolver::RESOLVER_STATS_SUCCESSES &&
+                          static_cast<int32_t>(ResolverStats::STATS_ERRORS) ==
+                                  IDnsResolver::RESOLVER_STATS_ERRORS &&
+                          static_cast<int32_t>(ResolverStats::STATS_TIMEOUTS) ==
+                                  IDnsResolver::RESOLVER_STATS_TIMEOUTS &&
+                          static_cast<int32_t>(ResolverStats::STATS_INTERNAL_ERRORS) ==
                                   IDnsResolver::RESOLVER_STATS_INTERNAL_ERRORS &&
-                          ResolverStats::STATS_RTT_AVG == IDnsResolver::RESOLVER_STATS_RTT_AVG &&
-                          ResolverStats::STATS_LAST_SAMPLE_TIME ==
+                          static_cast<int32_t>(ResolverStats::STATS_RTT_AVG) ==
+                                  IDnsResolver::RESOLVER_STATS_RTT_AVG &&
+                          static_cast<int32_t>(ResolverStats::STATS_LAST_SAMPLE_TIME) ==
                                   IDnsResolver::RESOLVER_STATS_LAST_SAMPLE_TIME &&
-                          ResolverStats::STATS_USABLE == IDnsResolver::RESOLVER_STATS_USABLE &&
-                          ResolverStats::STATS_COUNT == IDnsResolver::RESOLVER_STATS_COUNT,
+                          static_cast<int32_t>(ResolverStats::STATS_USABLE) ==
+                                  IDnsResolver::RESOLVER_STATS_USABLE &&
+                          static_cast<int32_t>(ResolverStats::STATS_COUNT) ==
+                                  IDnsResolver::RESOLVER_STATS_COUNT,
                   "AIDL and ResolverStats.h out of sync");
     int nscount = -1;
     sockaddr_storage res_servers[MAXNS];
@@ -162,14 +171,18 @@ int getDnsInfo(unsigned netId, std::vector<std::string>* servers, std::vector<st
 ResolverController::ResolverController()
     : mDns64Configuration(make_shared<Dns64Configuration>(
               gResNetdCallbacks.get_network_context,
-              std::bind(sendNat64PrefixEvent, std::placeholders::_1))) {}
+              std::bind(sendNat64PrefixEvent, std::placeholders::_1))),
+      mDnsProxy(53) {}
 
 void ResolverController::destroyNetworkCache(unsigned netId) {
     LOG(VERBOSE) << __func__ << ": netId = " << netId;
 
     // Report NetworkDnsServerSupportReported metrics before the cleanup.
     auto& privateDnsConfiguration = PrivateDnsConfiguration::getInstance();
-    NetworkDnsServerSupportReported event = privateDnsConfiguration.getStatusForMetrics(netId);
+    // TODO(b/507235686): Clean up all the configIds for the current network once
+    // multi-configuration is supported.
+    NetworkDnsServerSupportReported event =
+            privateDnsConfiguration.getStatusForMetrics(netId, kLegacyConfigId);
     const std::string str = event.servers().SerializeAsString();
     stats::BytesField bytesField{str.c_str(), str.size()};
     android::net::stats::stats_write(android::net::stats::NETWORK_DNS_SERVER_SUPPORT_REPORTED,
@@ -225,7 +238,7 @@ int ResolverController::setResolverConfiguration(const ResolverParamsParcel& res
     }
 
     if (is_mdns_supported_transport_types(resolverParams.transportTypes)) {
-        if (err = resolv_stats_set_addrs(resolverParams.netId, PROTO_MDNS,
+        if (err = resolv_stats_set_addrs(resolverParams.netId, kCleartextConfigId, PROTO_MDNS,
                                          {"ff02::fb", "224.0.0.251"}, 5353);
             err != 0) {
             return err;
@@ -233,6 +246,18 @@ int ResolverController::setResolverConfiguration(const ResolverParamsParcel& res
     }
 
     return resolv_set_nameservers(resolverParams);
+}
+
+int ResolverController::setQueryParamsAssignmentsForNetwork(
+        int32_t netId,
+        const std::vector<aidl::android::net::resolv::unstable::QueryParamsAssignmentParcel>&
+                queryParamsAssignments) {
+    if (!has_named_cache(netId)) {
+        return -ENOENT;
+    }
+    auto& privateDnsConfiguration = PrivateDnsConfiguration::getInstance();
+    return privateDnsConfiguration.setQueryParamsAssignmentsForNetwork(netId,
+                                                                       queryParamsAssignments);
 }
 
 int ResolverController::getResolverInfo(int32_t netId, std::vector<std::string>* servers,
@@ -252,7 +277,9 @@ int ResolverController::getResolverInfo(int32_t netId, std::vector<std::string>*
     // Serialize the information for binder.
     ResolverStats::encodeAll(res_stats, stats);
 
-    const auto privateDnsStatus = PrivateDnsConfiguration::getInstance().getStatus(netId);
+    // TODO(b/507235686): Use the list of configIds once multi-user Private DNS is supported.
+    const auto privateDnsStatus =
+            PrivateDnsConfiguration::getInstance().getStatus(netId, kLegacyConfigId);
     for (const auto& [server, _] : privateDnsStatus.dotServersMap) {
         tlsServers->push_back(server.toIpString());
     }
@@ -285,12 +312,24 @@ int ResolverController::getPrefix64(unsigned netId, netdutils::IPPrefix* prefix)
     return 0;
 }
 
+int ResolverController::enableProxy() {
+    return mDnsProxy.enable();
+}
+
+int ResolverController::disableProxyForTest() {
+    return mDnsProxy.disable();
+}
+
+bool ResolverController::isProxyEnabled() const {
+    return mDnsProxy.isProxyEnabled();
+}
+
 int ResolverController::configureDnsForwarding(uint32_t ifindex, uint32_t netid, uint32_t uid) {
-    return mDnsProxy->configureDnsForwarding(ifindex, netid, uid);
+    return mDnsProxy.configureDnsForwarding(ifindex, netid, uid);
 }
 
 int ResolverController::stopDnsForwarding(uint32_t ifindex) {
-    return mDnsProxy->stopDnsForwarding(ifindex);
+    return mDnsProxy.stopDnsForwarding(ifindex);
 }
 
 void ResolverController::dump(DumpWriter& dw, unsigned netId) {
@@ -355,7 +394,9 @@ void ResolverController::dump(DumpWriter& dw, unsigned netId) {
         }
 
         mDns64Configuration->dump(dw, netId);
-        const auto privateDnsStatus = PrivateDnsConfiguration::getInstance().getStatus(netId);
+        // TODO(b/507235686): Use the list of configIds once multi-user Private DNS is supported.
+        const auto privateDnsStatus =
+                PrivateDnsConfiguration::getInstance().getStatus(netId, kLegacyConfigId);
         dw.println("Private DNS mode: %s", getPrivateDnsModeString(privateDnsStatus.mode));
         if (privateDnsStatus.dotServersMap.size() == 0) {
             dw.println("No DoT servers configured");

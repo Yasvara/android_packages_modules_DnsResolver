@@ -55,14 +55,20 @@ namespace {
 
 constexpr const char kCaCertDir[] = "/system/etc/security/cacerts";
 
-int waitForReading(int fd, int timeoutMs = -1) {
-    pollfd fds = {.fd = fd, .events = POLLIN};
-    return TEMP_FAILURE_RETRY(poll(&fds, 1, timeoutMs));
-}
-
-int waitForWriting(int fd, int timeoutMs = -1) {
-    pollfd fds = {.fd = fd, .events = POLLOUT};
-    return TEMP_FAILURE_RETRY(poll(&fds, 1, timeoutMs));
+int waitForEvent(int fd, int shutdownFd, short events, int timeoutMs = -1) {
+    pollfd fds[2] = {
+            {.fd = fd, .events = events},
+            {.fd = shutdownFd, .events = POLLIN},
+    };
+    const int ret = TEMP_FAILURE_RETRY(poll(fds, std::size(fds), timeoutMs));
+    if (ret <= 0) {
+        return ret;
+    }
+    if (fds[1].revents != 0) {
+        errno = ECANCELED;
+        return -1;
+    }
+    return ret;
 }
 
 }  // namespace
@@ -107,9 +113,9 @@ Status DnsTlsSocket::tcpConnect() {
     // Send 5 keepalives, 3 seconds apart, after 15 seconds of inactivity.
     enableTcpKeepAlives(mSslFd.get(), 15U, 5U, 3U).ignoreError();
 
-    if (connect(mSslFd.get(), reinterpret_cast<const struct sockaddr *>(&mServer.ss),
+    if (connect(mSslFd.get(), reinterpret_cast<const struct sockaddr*>(&mServer.ss),
                 sizeof(mServer.ss)) != 0 &&
-            errno != EINPROGRESS) {
+        errno != EINPROGRESS) {
         const int err = errno;
         PLOG(WARNING) << "Socket failed to connect, errno=" << err;
         mSslFd.reset();
@@ -282,7 +288,8 @@ bssl::UniquePtr<SSL> DnsTlsSocket::sslConnect(int fd) {
                 // SSL_ERROR_WANT_READ is returned because the application data has been sent during
                 // the TCP connection handshake, the device is waiting for the SSL handshake reply
                 // from the server.
-                if (int err = waitForReading(fd, mConnectTimeoutMs); err <= 0) {
+                if (int err = waitForEvent(fd, mShutdownEvent.get(), POLLIN, mConnectTimeoutMs);
+                    err <= 0) {
                     PLOG(WARNING) << "SSL_connect read error " << err << ", mark 0x" << std::hex
                                   << mMark;
                     return nullptr;
@@ -291,7 +298,8 @@ bssl::UniquePtr<SSL> DnsTlsSocket::sslConnect(int fd) {
             case SSL_ERROR_WANT_WRITE:
                 // If no application data is sent during the TCP connection handshake, the
                 // device is waiting for the connection established to perform SSL handshake.
-                if (int err = waitForWriting(fd, mConnectTimeoutMs); err <= 0) {
+                if (int err = waitForEvent(fd, mShutdownEvent.get(), POLLOUT, mConnectTimeoutMs);
+                    err <= 0) {
                     PLOG(WARNING) << "SSL_connect write error " << err << ", mark 0x" << std::hex
                                   << mMark;
                     return nullptr;
@@ -309,59 +317,6 @@ bssl::UniquePtr<SSL> DnsTlsSocket::sslConnect(int fd) {
     return ssl;
 }
 
-bssl::UniquePtr<SSL> DnsTlsSocket::sslConnectV2(int fd) {
-    bssl::UniquePtr<SSL> ssl;
-    if (ssl = prepareForSslConnect(fd); !ssl) {
-        return nullptr;
-    }
-
-    for (;;) {
-        LOG(DEBUG) << " Calling SSL_connect with mark 0x" << std::hex << mMark;
-        int ret = SSL_connect(ssl.get());
-        LOG(INFO) << " SSL_connect returned " << ret << " with mark 0x" << std::hex << mMark;
-        if (ret == 1) break;  // SSL handshake complete;
-
-        enum { SSLFD = 0, EVENTFD = 1 };
-        pollfd fds[2] = {
-                {.fd = mSslFd.get(), .events = 0},
-                {.fd = mShutdownEvent.get(), .events = POLLIN},
-        };
-
-        const int ssl_err = SSL_get_error(ssl.get(), ret);
-        switch (ssl_err) {
-            case SSL_ERROR_WANT_READ:
-                fds[SSLFD].events = POLLIN;
-                break;
-            case SSL_ERROR_WANT_WRITE:
-                fds[SSLFD].events = POLLOUT;
-                break;
-            default:
-                PLOG(WARNING) << "SSL_connect ssl error =" << ssl_err << ", mark 0x" << std::hex
-                              << mMark;
-                return nullptr;
-        }
-
-        int n = TEMP_FAILURE_RETRY(poll(fds, std::size(fds), mConnectTimeoutMs));
-        if (n <= 0) {
-            PLOG(WARNING) << ((n == 0) ? "handshake timeout" : "Poll failed");
-            return nullptr;
-        }
-
-        if (fds[EVENTFD].revents & (POLLIN | POLLERR)) {
-            LOG(WARNING) << "Got shutdown request during handshake";
-            return nullptr;
-        }
-        if (fds[SSLFD].revents & POLLERR) {
-            LOG(WARNING) << "Got POLLERR on SSLFD during handshake";
-            return nullptr;
-        }
-    }
-
-    LOG(DEBUG) << mMark << " handshake complete";
-
-    return ssl;
-}
-
 void DnsTlsSocket::sslDisconnect() {
     if (mSsl) {
         SSL_shutdown(mSsl.get());
@@ -370,27 +325,33 @@ void DnsTlsSocket::sslDisconnect() {
     mSslFd.reset();
 }
 
-bool DnsTlsSocket::sslWrite(const Slice buffer) {
+bool DnsTlsSocket::sslWrite(const Slice buffer, int timeoutMs) {
     LOG(DEBUG) << mMark << " Writing " << buffer.size() << " bytes";
-    for (;;) {
-        int ret = SSL_write(mSsl.get(), buffer.base(), buffer.size());
-        if (ret == int(buffer.size())) break;  // SSL write complete;
+    size_t remaining = buffer.size();
+    while (remaining > 0) {
+        int ret = SSL_write(mSsl.get(), buffer.limit() - remaining, remaining);
 
         if (ret < 1) {
             const int ssl_err = SSL_get_error(mSsl.get(), ret);
             switch (ssl_err) {
                 case SSL_ERROR_WANT_WRITE:
-                    if (int err = waitForWriting(mSslFd.get()); err <= 0) {
-                        PLOG(WARNING) << "Poll failed in sslWrite, error " << err;
+                    if (int err = waitForEvent(mSslFd.get(), mShutdownEvent.get(), POLLOUT,
+                                               timeoutMs);
+                        err <= 0) {
+                        if (err == 0) {
+                            LOG(WARNING) << "Poll timeout in sslWrite";
+                        } else {
+                            PLOG(WARNING) << "Poll failed in sslWrite, error " << err;
+                        }
                         return false;
                     }
                     continue;
-                case 0:
-                    break;  // SSL write complete;
                 default:
                     LOG(DEBUG) << "SSL_write error " << ssl_err;
                     return false;
             }
+        } else {
+            remaining -= ret;
         }
     }
     LOG(DEBUG) << mMark << " Wrote " << buffer.size() << " bytes";
@@ -400,7 +361,7 @@ bool DnsTlsSocket::sslWrite(const Slice buffer) {
 void DnsTlsSocket::loop() {
     std::lock_guard guard(mLock);
     std::deque<std::vector<uint8_t>> q;
-    const int timeout_msecs = DnsTlsSocket::kIdleTimeout.count() * 1000;
+    const int timeout_msecs = mIdleTimeout.count() * 1000;
 
     setThreadName(fmt::format("TlsListen_{}", mMark & 0xffff));
 
@@ -411,7 +372,7 @@ void DnsTlsSocket::loop() {
             transitionState(State::CONNECTING, State::WAIT_FOR_DELETE);
             return;
         }
-        if (mSsl = sslConnectV2(mSslFd.get()); !mSsl) {
+        if (mSsl = sslConnect(mSslFd.get()); !mSsl) {
             LOG(WARNING) << "TLS Handshake failed";
             mObserver->onClosed();
             transitionState(State::CONNECTING, State::WAIT_FOR_DELETE);
@@ -424,7 +385,7 @@ void DnsTlsSocket::loop() {
 
     while (true) {
         // poll() ignores negative fds
-        struct pollfd fds[2] = { { .fd = -1 }, { .fd = -1 } };
+        struct pollfd fds[2] = {{.fd = -1}, {.fd = -1}};
         enum { SSLFD = 0, EVENTFD = 1 };
 
         // Always listen for a response from server.
@@ -581,7 +542,7 @@ void DnsTlsSocket::transitionState(State from, State to) {
 }
 
 // Read exactly len bytes into buffer or fail with an SSL error code
-int DnsTlsSocket::sslRead(const Slice buffer, bool wait) {
+int DnsTlsSocket::sslRead(const Slice buffer, bool wait, int timeoutMs) {
     size_t remaining = buffer.size();
     while (remaining > 0) {
         int ret = SSL_read(mSsl.get(), buffer.limit() - remaining, remaining);
@@ -595,8 +556,13 @@ int DnsTlsSocket::sslRead(const Slice buffer, bool wait) {
         if (ret < 0) {
             const int ssl_err = SSL_get_error(mSsl.get(), ret);
             if (wait && ssl_err == SSL_ERROR_WANT_READ) {
-                if (int err = waitForReading(mSslFd.get()); err <= 0) {
-                    PLOG(WARNING) << "Poll failed in sslRead, error " << err;
+                if (int err = waitForEvent(mSslFd.get(), mShutdownEvent.get(), POLLIN, timeoutMs);
+                    err <= 0) {
+                    if (err == 0) {
+                        LOG(WARNING) << "Poll timeout in sslRead";
+                    } else {
+                        PLOG(WARNING) << "Poll failed in sslRead, error " << err;
+                    }
                     return SSL_ERROR_SYSCALL;
                 }
                 continue;
@@ -613,7 +579,7 @@ int DnsTlsSocket::sslRead(const Slice buffer, bool wait) {
 }
 
 bool DnsTlsSocket::sendQuery(const std::vector<uint8_t>& buf) {
-    if (!sslWrite(netdutils::makeSlice(buf))) {
+    if (!sslWrite(netdutils::makeSlice(buf), mIdleTimeout.count() * 1000)) {
         return false;
     }
     LOG(DEBUG) << mMark << " SSL_write complete";
@@ -623,7 +589,7 @@ bool DnsTlsSocket::sendQuery(const std::vector<uint8_t>& buf) {
 bool DnsTlsSocket::readResponse() {
     LOG(DEBUG) << "reading response";
     uint8_t responseHeader[2];
-    int err = sslRead(Slice(responseHeader, 2), false);
+    int err = sslRead(Slice(responseHeader, 2), false, mIdleTimeout.count() * 1000);
     if (err == SSL_ERROR_WANT_READ) {
         LOG(DEBUG) << "Ignoring spurious wakeup from server";
         return true;
@@ -637,7 +603,8 @@ bool DnsTlsSocket::readResponse() {
     const uint16_t responseSize = (responseHeader[0] << 8) | responseHeader[1];
     LOG(DEBUG) << mMark << " Expecting response of size " << responseSize;
     std::vector<uint8_t> response(std::min(responseSize, MAX_SIZE));
-    if (sslRead(netdutils::makeSlice(response), true) != SSL_ERROR_NONE) {
+    if (sslRead(netdutils::makeSlice(response), true, mIdleTimeout.count() * 1000) !=
+        SSL_ERROR_NONE) {
         LOG(DEBUG) << mMark << " Failed to read " << response.size() << " bytes";
         return false;
     }
@@ -645,7 +612,8 @@ bool DnsTlsSocket::readResponse() {
     while (remainingBytes > 0) {
         constexpr uint16_t CHUNK_SIZE = 2048;
         std::vector<uint8_t> discard(std::min(remainingBytes, CHUNK_SIZE));
-        if (sslRead(netdutils::makeSlice(discard), true) != SSL_ERROR_NONE) {
+        if (sslRead(netdutils::makeSlice(discard), true, mIdleTimeout.count() * 1000) !=
+            SSL_ERROR_NONE) {
             LOG(DEBUG) << mMark << " Failed to discard " << discard.size() << " bytes";
             return false;
         }

@@ -202,8 +202,11 @@ class BaseTest : public NetNativeTestBase {
     bool WaitForPrivateDnsValidation(std::string serverAddr, bool validated, int protocol) {
         return sUnsolicitedEventListener->waitForPrivateDnsValidation(
                 serverAddr,
-                validated ? IDnsResolverUnsolicitedEventListener::VALIDATION_RESULT_SUCCESS
-                          : IDnsResolverUnsolicitedEventListener::VALIDATION_RESULT_FAILURE,
+                validated
+                        ? static_cast<int32_t>(
+                                  IDnsResolverUnsolicitedEventListener::VALIDATION_RESULT_SUCCESS)
+                        : static_cast<int32_t>(
+                                  IDnsResolverUnsolicitedEventListener::VALIDATION_RESULT_FAILURE),
                 protocol);
     }
 
@@ -275,6 +278,7 @@ class BasePrivateDnsTest : public BaseTest {
         mDohProbeTimeoutScopedProp = std::make_unique<ScopedSystemProperties>(
                 kDohProbeTimeoutFlag, std::to_string(expectedProbeTimeout));
         BaseTest::SetUp();
+        mDnsClient.disableProxyForTest();
 
         static const std::vector<DnsRecord> records = {
                 {kQueryHostname, ns_type::ns_t_a, kQueryAnswerA},
@@ -301,9 +305,19 @@ class BasePrivateDnsTest : public BaseTest {
     };
 
     void expectQueries(int dnsQueries, int dotQueries, int dohQueries) {
-        EXPECT_EQ(dns.queries().size(), static_cast<size_t>(dnsQueries));
-        EXPECT_EQ(dot.queries(), dotQueries);
-        EXPECT_EQ(doh.queries(), dohQueries);
+        EXPECT_EQ(dns.queries().size(), static_cast<size_t>(dnsQueries))
+                << "Queries: " << dns.dumpQueries();
+        EXPECT_EQ(dot.queries(), dotQueries) << "Queries: " << dot_backend.dumpQueries();
+        EXPECT_EQ(doh.queries(), dohQueries) << "Queries: " << doh_backend.dumpQueries();
+    }
+
+    void expectQueriesFor(const char* host_name, int dnsQueries, int dotQueries, int dohQueries) {
+        EXPECT_EQ(GetNumQueries(dns, host_name), static_cast<size_t>(dnsQueries))
+                << "Queries: " << dns.dumpQueries();
+        EXPECT_EQ(GetNumQueries(dot_backend, host_name), static_cast<size_t>(dotQueries))
+                << "Queries: " << dot_backend.dumpQueries();
+        EXPECT_EQ(GetNumQueries(doh_backend, host_name), static_cast<size_t>(dohQueries))
+                << "Queries: " << doh_backend.dumpQueries();
     }
 
     // Used when a DoH probe is sent while the DoH server doesn't respond.
@@ -408,6 +422,20 @@ INSTANTIATE_TEST_SUITE_P(PrivateDns, TransportParameterizedTest,
                              return name;
                          });
 
+bool waitForDohQueries(const test::DohFrontend& doh, int expected_count) {
+    constexpr int intervalMs = 20;
+    constexpr int timeoutMs = 5000;
+    int limit = timeoutMs / intervalMs;
+    for (int count = 0; count <= limit; ++count) {
+        if (doh.queries() >= expected_count) {
+            sleep_for(milliseconds(200));
+            return true;
+        }
+        sleep_for(milliseconds(intervalMs));
+    }
+    return false;
+}
+
 TEST_P(TransportParameterizedTest, GetAddrInfo) {
     // TODO: Remove the flags and fix the test.
     ScopedSystemProperties sp1(kDotAsyncHandshakeFlag, "0");
@@ -426,6 +454,7 @@ TEST_P(TransportParameterizedTest, GetAddrInfo) {
     // Have the test independent of the number of sent queries in private DNS validation, because
     // the DnsResolver can send either 1 or 2 queries in DoT validation.
     if (testParamHasDoh()) {
+        EXPECT_TRUE(waitForDohQueries(doh, 1));
         doh.clearQueries();
     }
     if (testParamHasDot()) {
@@ -918,9 +947,15 @@ TEST_F(PrivateDnsDohTest, TemporaryConnectionStalled) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
+    // Frontend clearQueries() only resets atomic query counters on the proxy frontends; it does not
+    // clear the query records in the backend DNS servers. Clear the backends explicitly so their
+    // query logs and failure dumps (dumpQueries) do not retain earlier validation probe queries.
+    dot_backend.clearQueries();
+    doh_backend.clearQueries();
 
     EXPECT_TRUE(doh.block_sending(true));
     Stopwatch s;
@@ -931,7 +966,7 @@ TEST_F(PrivateDnsDohTest, TemporaryConnectionStalled) {
 
     expectAnswersValid(fd, AF_INET, kQueryAnswerA);
     EXPECT_GT(s.timeTakenUs() / 1000, connectionStalledTimeMs);
-    EXPECT_NO_FAILURE(expectQueries(0 /* dns */, 0 /* dot */, 1 /* doh */));
+    EXPECT_NO_FAILURE(expectQueriesFor(kQueryHostname, 0 /* dns */, 0 /* dot */, 1 /* doh */));
 }
 
 // (b/207301204): Tests that the DnsResolver will try DoT rather than DoH if there are excess
@@ -971,6 +1006,7 @@ TEST_F(PrivateDnsDohTest, ExcessDnsRequests) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1067,6 +1103,7 @@ TEST_F(PrivateDnsDohTest, RunOutOfDataLimit) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1116,6 +1153,7 @@ TEST_F(PrivateDnsDohTest, RunOutOfStreams) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1154,6 +1192,7 @@ TEST_F(PrivateDnsDohTest, ReconnectAfterIdleTimeout) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1195,6 +1234,7 @@ TEST_F(PrivateDnsDohTest, ConnectionIdleTimer) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1290,6 +1330,7 @@ TEST_F(PrivateDnsDohTest, RemoteConnectionClosed) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();
@@ -1317,6 +1358,7 @@ TEST_F(PrivateDnsDohTest, ReceiveResetStream) {
     EXPECT_TRUE(WaitForDohValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(WaitForDotValidationSuccess(test::kDefaultListenAddr));
     EXPECT_TRUE(dot.waitForQueries(1));
+    EXPECT_TRUE(doh.waitForQueries(1));
     dot.clearQueries();
     doh.clearQueries();
     dns.clearQueries();

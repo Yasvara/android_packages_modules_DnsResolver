@@ -18,8 +18,8 @@
 use crate::doh::boot_time::BootTime;
 use crate::doh::connection::driver::Cause;
 use crate::doh::connection::driver::HandshakeInfo;
-use crate::doh::network::ServerInfo;
-use crate::doh::network::SocketTagger;
+use crate::doh::server::ServerInfo;
+use crate::doh::server::SocketTagger;
 use log::{debug, error, warn};
 use quiche::h3;
 use std::future::Future;
@@ -29,11 +29,14 @@ use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 
 pub mod driver;
+#[cfg(test)]
+pub mod test_server;
 
 pub use driver::Stream;
-use driver::{drive, Request};
+use driver::{Request, drive};
 
 #[derive(Debug, Clone)]
 pub enum Status {
@@ -219,9 +222,15 @@ impl Connection {
         &self,
         headers: Vec<h3::Header>,
         expiry: Option<BootTime>,
-    ) -> Result<impl Future<Output = Option<Stream>>> {
+    ) -> Result<impl Future<Output = Option<Stream>> + use<>> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.request_tx.send(Request { headers, response_tx, expiry }).await?;
-        Ok(async move { response_rx.await.ok() })
+        let cancel_token = CancellationToken::new();
+        self.request_tx
+            .send(Request { headers, response_tx, cancel_token: cancel_token.clone(), expiry })
+            .await?;
+        Ok(async move {
+            let _guard = cancel_token.drop_guard();
+            response_rx.await.ok()
+        })
     }
 }

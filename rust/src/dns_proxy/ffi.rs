@@ -14,72 +14,83 @@
  * limitations under the License.
  */
 
-//! DNS Proxy C FFI .
+//! DNS Proxy C FFI.
 
-use crate::dns_proxy::server::NetworkContext;
-use crate::dns_proxy::server::Server;
-use crate::dns_proxy::server::UpstreamConfig;
-use crate::dns_proxy::socketbroker::SocketBroker;
+use crate::dns_proxy::server::{CppCallbacks, Server, UpstreamConfig};
 use cxx::UniquePtr;
-use socket2::Domain;
-use socket2::Socket;
-use socket2::Type;
-use static_assertions::assert_impl_all;
 use std::net::IpAddr;
-use std::net::Ipv6Addr;
-use std::net::SocketAddrV6;
+use std::sync::Mutex;
 
 #[cxx::bridge(namespace = "android::net::dns_proxy_ffi")]
-#[allow(clippy::needless_maybe_sized)]
 mod cpp2rust {
     unsafe extern "C++" {
         include!("rust/src/dns_proxy/net_context_client.h");
 
-        type DnsMarkCallback;
-        type NameServersCallback;
+        type GetDnsMarkCallback;
+        type GetNameServersCallback;
 
         /// Gets the DNS mark given the net_id of the DNS and uid of the requesting app.
-        fn get_dns_mark(callback: &DnsMarkCallback, net_id: u32, uid: u32) -> u32;
+        fn get_dns_mark(callback: &GetDnsMarkCallback, net_id: u32, uid: u32) -> u32;
 
         /// Gets the nameservers given the net_id of the DNS.
         ///
         /// Returns the vector of IP address literals (e.g.: {"8.8.8.8"})
         /// return value wrapped in UniquePtr since rust cannot obtain a C++ vector by value.
         fn get_name_servers(
-            callback: &NameServersCallback,
+            callback: &GetNameServersCallback,
             net_id: u32,
         ) -> UniquePtr<CxxVector<CxxString>>;
     }
     extern "Rust" {
-        type OpaqueServer;
+        type FfiServer;
 
         fn ffi_proxy_server_new(
-            get_dns_mark_cb: UniquePtr<DnsMarkCallback>,
-            get_name_servers_cb: UniquePtr<NameServersCallback>,
-            use_socket_broker: bool,
-        ) -> Box<OpaqueServer>;
+            get_dns_mark_cb: UniquePtr<GetDnsMarkCallback>,
+            get_name_servers_cb: UniquePtr<GetNameServersCallback>,
+            port: u16,
+        ) -> Box<FfiServer>;
 
-        fn ffi_configure_forwarding(self: &OpaqueServer, ifindex: u32, netid: u32, uid: u32)
-            -> i32;
-        fn ffi_stop_forwarding(self: &OpaqueServer, ifindex: u32) -> i32;
+        fn enable(self: &FfiServer) -> i32;
+        fn disable(self: &FfiServer) -> i32;
+        fn is_enabled(self: &FfiServer) -> bool;
+        fn configure_forwarding(self: &FfiServer, ifindex: u32, netid: u32, uid: u32) -> i32;
+        fn stop_forwarding(self: &FfiServer, ifindex: u32) -> i32;
+        #[cfg(feature = "ffi-test-only")]
+        fn panic_for_test(self: &FfiServer) -> i32;
     }
 }
 
-// Safety: The C++ code which constructs the callback must guarantee that it can be moved between
+// Safety: The C++ code which constructs the callback must guarantee that it can be moved across
 // threads: no usage of thread-local resources.
-unsafe impl Send for cpp2rust::DnsMarkCallback {}
-// Safety: The C++ code which constructs the callback must guarantee that it can be moved between
+unsafe impl Send for cpp2rust::GetDnsMarkCallback {}
+// Safety: The C++ code which constructs the callback must guarantee that it can be called across
 // threads: no usage of thread-local resources.
-unsafe impl Send for cpp2rust::NameServersCallback {}
+unsafe impl Sync for cpp2rust::GetDnsMarkCallback {}
+// Safety: The C++ code which constructs the callback must guarantee that it can be moved across
+// threads: no usage of thread-local resources.
+unsafe impl Send for cpp2rust::GetNameServersCallback {}
+// Safety: The C++ code which constructs the callback must guarantee that it can be called across
+// threads: no usage of thread-local resources.
+unsafe impl Sync for cpp2rust::GetNameServersCallback {}
 
-struct ResolverCallbacks {
-    get_dns_mark_cb: UniquePtr<cpp2rust::DnsMarkCallback>,
-    get_name_servers_cb: UniquePtr<cpp2rust::NameServersCallback>,
+struct FfiCppCallbacks {
+    get_dns_mark_cb: UniquePtr<cpp2rust::GetDnsMarkCallback>,
+    get_name_servers_cb: UniquePtr<cpp2rust::GetNameServersCallback>,
 }
 
-impl NetworkContext for ResolverCallbacks {
+impl FfiCppCallbacks {
+    fn new(
+        get_dns_mark_cb: UniquePtr<cpp2rust::GetDnsMarkCallback>,
+        get_name_servers_cb: UniquePtr<cpp2rust::GetNameServersCallback>,
+    ) -> Self {
+        assert!(get_dns_mark_cb.as_ref().is_some(), "GetDnsMarkCallback is null");
+        assert!(get_name_servers_cb.as_ref().is_some(), "GetNameServersCallback is null");
+        Self { get_dns_mark_cb, get_name_servers_cb }
+    }
+}
+
+impl CppCallbacks for FfiCppCallbacks {
     fn get_dns_mark(&self, upstream: &UpstreamConfig) -> u32 {
-        // TODO: move to the constructor
         let cb = self.get_dns_mark_cb.as_ref().unwrap();
         cpp2rust::get_dns_mark(cb, upstream.netid, upstream.uid)
     }
@@ -101,68 +112,46 @@ impl NetworkContext for ResolverCallbacks {
     }
 }
 
-type OpaqueServer = Server;
-assert_impl_all!(Server: Send, Sync);
+/// A concrete instance of `Server` specific to Android's DnsResolver.
+///
+/// Because we expect methods to be called over a binder thread pool, we have to ensure that access
+/// to this struct is thread-safe, so we wrap access to `Server` in a `Mutex`.
+struct FfiServer {
+    server: Mutex<Server<FfiCppCallbacks>>,
+}
 
 fn ffi_proxy_server_new(
-    get_dns_mark_cb: UniquePtr<cpp2rust::DnsMarkCallback>,
-    get_name_servers_cb: UniquePtr<cpp2rust::NameServersCallback>,
-    use_socket_broker: bool,
-) -> Box<OpaqueServer> {
-    let network_context = ResolverCallbacks { get_dns_mark_cb, get_name_servers_cb };
-
-    // TODO: consider whether panicking on error is ok here and below.
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-    let socket = if use_socket_broker {
-        // Note that SocketBroker::fork_exec() blocks until the socketbroker is ready.
-        let mut socketbroker = SocketBroker::fork_exec(&runtime).unwrap();
-
-        // udp_socket is guaranteed to exist if socketbroker::fork_exec succeeded.
-        socketbroker.udp_socket.take().unwrap()
-    } else {
-        // TODO: this block copied from socketbroker/src/main.rs:create_socket() -- merge with it.
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM.nonblocking().cloexec(), None).unwrap();
-
-        socket.set_only_v6(false).unwrap();
-        socket.set_reuse_address(true).unwrap();
-
-        // Bind socket to port 53
-        let addr = SocketAddrV6::new(
-            Ipv6Addr::UNSPECIFIED,
-            53, /*port*/
-            0,  /*flowinfo*/
-            0,  /*scope*/
-        );
-
-        socket.bind(&addr.into()).unwrap();
-
-        socket.into()
-    };
-    Box::new(Server::new(runtime, socket, network_context).unwrap())
+    get_dns_mark_cb: UniquePtr<cpp2rust::GetDnsMarkCallback>,
+    get_name_servers_cb: UniquePtr<cpp2rust::GetNameServersCallback>,
+    port: u16,
+) -> Box<FfiServer> {
+    let callbacks = FfiCppCallbacks::new(get_dns_mark_cb, get_name_servers_cb);
+    Box::new(FfiServer { server: Mutex::new(Server::new(callbacks, port)) })
 }
 
-pub trait IntoErrorCode {
-    fn into_error_code(self) -> i32;
-}
-
-impl<T> IntoErrorCode for anyhow::Result<T> {
-    fn into_error_code(self) -> i32 {
-        match self {
-            Ok(_) => 0,
-            Err(_) => -121, // EREMOTEIO
-        }
-    }
-}
-
-impl OpaqueServer {
-    fn ffi_configure_forwarding(self: &OpaqueServer, ifindex: u32, netid: u32, uid: u32) -> i32 {
-        // TODO: consider logging error here before it gets lost.
-        self.configure_dns_forwarding(ifindex, netid, uid).into_error_code()
+impl FfiServer {
+    fn enable(&self) -> i32 {
+        self.server.lock().unwrap().enable()
     }
 
-    fn ffi_stop_forwarding(self: &OpaqueServer, ifindex: u32) -> i32 {
-        // TODO: consider logging error here before it gets lost.
-        self.stop_forwarding(ifindex).into_error_code()
+    fn disable(&self) -> i32 {
+        self.server.lock().unwrap().disable()
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.server.lock().unwrap().is_enabled()
+    }
+
+    fn configure_forwarding(&self, ifindex: u32, netid: u32, uid: u32) -> i32 {
+        self.server.lock().unwrap().configure_forwarding(ifindex, netid, uid)
+    }
+
+    fn stop_forwarding(&self, ifindex: u32) -> i32 {
+        self.server.lock().unwrap().stop_forwarding(ifindex)
+    }
+
+    #[cfg(feature = "ffi-test-only")]
+    fn panic_for_test(&self) -> i32 {
+        self.server.lock().unwrap().panic_for_test()
     }
 }

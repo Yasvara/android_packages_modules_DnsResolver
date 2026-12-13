@@ -33,13 +33,16 @@ constexpr char GOOGLE_SERVER_IPV6[] = "2001:4860:4860::8888";
 static const int TIMEOUT_MS = 10000;
 constexpr int MAXPACKET = (8 * 1024);
 constexpr unsigned int MINIMAL_NET_ID = 100;
+constexpr uint32_t TEST_CONFIG_ID = 1;
 
 using android::base::unique_fd;
 
 // TODO: Move to DoHFFITest class.
 std::mutex m;
 std::condition_variable cv;
+bool validated = false;
 unsigned int dnsNetId;
+const char* server_ip;
 
 namespace {
 
@@ -71,12 +74,25 @@ bool haveIpv6() {
 
 }  // namespace
 
-class DoHFFITest : public NetNativeTestBase {
+class DoHFFITest : public NetNativeTestBase, public testing::WithParamInterface<bool> {
   public:
-    static void SetUpTestSuite() { doh_init_logger(DOH_LOG_LEVEL_TRACE); }
+    void SetUp() override {
+        loadDohLib(GetParam() ? "libresolvrs_doh_ffi_q24_for_doh_ffi_test.so"
+                              : "libresolvrs_doh_ffi_for_doh_ffi_test.so");
+        doh_init_logger(DOH_LOG_LEVEL_TRACE);
+    }
 };
 
-TEST_F(DoHFFITest, SmokeTest) {
+INSTANTIATE_TEST_SUITE_P(DoHFFITest, DoHFFITest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "Quiche_0_24" : "Quiche_0_17";
+                         });
+
+TEST_P(DoHFFITest, SmokeTest) {
+    {
+        std::lock_guard<std::mutex> lock(m);
+        validated = false;
+    }
     getNetworkForDns(&dnsNetId);
     ASSERT_GE(dnsNetId, MINIMAL_NET_ID) << "No available networks";
     LOG(INFO) << "dnsNetId: " << dnsNetId;
@@ -85,12 +101,18 @@ TEST_F(DoHFFITest, SmokeTest) {
     const bool have_ipv6 = haveIpv6();
     ASSERT_TRUE(have_ipv4 | have_ipv6) << "No connectivity on network " << dnsNetId;
 
-    const static char* server_ip = have_ipv6 ? GOOGLE_SERVER_IPV6 : GOOGLE_SERVER_IP;
-    auto validation_cb = [](uint32_t netId, bool success, const char* ip_addr, const char* host) {
+    server_ip = have_ipv6 ? GOOGLE_SERVER_IPV6 : GOOGLE_SERVER_IP;
+    auto validation_cb = [](uint32_t netId, uint32_t configId, bool success, const char* ip_addr,
+                            const char* host) {
         EXPECT_EQ(netId, dnsNetId);
+        EXPECT_EQ(configId, TEST_CONFIG_ID);
         EXPECT_TRUE(success);
         EXPECT_STREQ(ip_addr, server_ip);
         EXPECT_STREQ(host, "");
+        {
+            std::lock_guard<std::mutex> lock(m);
+            validated = true;
+        }
         cv.notify_one();
     };
 
@@ -108,15 +130,17 @@ TEST_F(DoHFFITest, SmokeTest) {
 
     // sk_mark doesn't matter here because this test doesn't have permission to set sk_mark.
     // The DNS packet would be sent via default network.
-    EXPECT_EQ(doh_net_new(doh, dnsNetId, "https://dns.google/dns-query", /* domain */ "", server_ip,
-                          /* sk_mark */ 0, /* cert_path */ "", &flags,
-                          /* NetworkType::NT_WIFI */ 3,
-                          /* PrivateDnsMode::STRICT */ 2),
+    EXPECT_EQ(doh_server_new(doh, dnsNetId, TEST_CONFIG_ID, "https://dns.google/dns-query",
+                             /* domain */ "", server_ip,
+                             /* sk_mark */ 0, /* cert_path */ "", &flags,
+                             /* NetworkType::NT_WIFI */ 3,
+                             /* PrivateDnsMode::STRICT */ 2),
               0);
     {
-        std::unique_lock<std::mutex> lk(m);
-        EXPECT_EQ(cv.wait_for(lk, std::chrono::milliseconds(TIMEOUT_MS)),
-                  std::cv_status::no_timeout);
+        std::unique_lock<std::mutex> lock(m);
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::milliseconds(TIMEOUT_MS),
+                                [] { return validated; }))
+                << "DNS server did not validate within " << TIMEOUT_MS << "ms";
     }
 
     std::vector<uint8_t> buf(MAXPACKET, 0);
@@ -124,8 +148,9 @@ TEST_F(DoHFFITest, SmokeTest) {
                               nullptr, buf.data(), MAXPACKET);
     uint8_t answer[8192];
 
-    len = doh_query(doh, dnsNetId, buf.data(), len, answer, sizeof answer, TIMEOUT_MS);
+    len = doh_query(doh, dnsNetId, TEST_CONFIG_ID, buf.data(), len, answer, sizeof answer,
+                    TIMEOUT_MS);
     EXPECT_GT(len, 0);
-    doh_net_delete(doh, dnsNetId);
+    doh_server_delete(doh, dnsNetId, TEST_CONFIG_ID);
     doh_dispatcher_delete(doh);
 }

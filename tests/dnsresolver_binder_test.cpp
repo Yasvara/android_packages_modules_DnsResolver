@@ -300,8 +300,25 @@ TEST_F(DnsResolverBinderTest, RegisterEventListener_onDnsEvent) {
     // TODO: Setup device configuration and DNS responser server as resolver test does.
     // Currently, leave DNS related configuration in this test because only it needs DNS
     // client-server testing environment.
+    class ScopedDnsClientInitializer {
+      public:
+        explicit ScopedDnsClientInitializer(DnsResponderClient& dnsClient) : mDnsClient(dnsClient) {
+            mDnsClient.SetUp();
+            mDnsClient.disableProxyForTest();
+        }
+        ~ScopedDnsClientInitializer() { mDnsClient.TearDown(); }
+
+        ScopedDnsClientInitializer(const ScopedDnsClientInitializer&) = delete;
+        ScopedDnsClientInitializer& operator=(const ScopedDnsClientInitializer&) = delete;
+        ScopedDnsClientInitializer(ScopedDnsClientInitializer&&) = delete;
+        ScopedDnsClientInitializer& operator=(ScopedDnsClientInitializer&&) = delete;
+
+      private:
+        DnsResponderClient& mDnsClient;
+    };
+
     DnsResponderClient dnsClient;
-    dnsClient.SetUp();
+    ScopedDnsClientInitializer dnsClientGuard(dnsClient);
 
     // Setup DNS responder server.
     constexpr char listen_srv[] = "53";
@@ -345,8 +362,6 @@ TEST_F(DnsResolverBinderTest, RegisterEventListener_onDnsEvent) {
 
     // Verify that all testcases are passed.
     EXPECT_TRUE(testOnDnsEvent->isVerified());
-
-    dnsClient.TearDown();
 }
 
 // TODO: Need to test more than one server cases.
@@ -630,19 +645,19 @@ static std::string getNetworkInterfaceNames(int netId, const std::vector<std::st
     for (const auto& line : lines) {
         // Find the beginning of the section for this netId.
         const std::string netIdMarker = "NetId: " + std::to_string(netId);
-        if (!foundNetId && !line.compare(0, netIdMarker.size(), netIdMarker)) {
+        if (!foundNetId && line == netIdMarker) {
             foundNetId = true;
             continue;
         }
 
         // A blank line terminates the section for this netId.
-        if (foundNetId && line.size() == 0) {
+        if (foundNetId && line.empty()) {
             foundNetId = false;
             break;
         }
 
         const std::string interfacesNamesPrefix = "  Interface names: ";
-        if (foundNetId && !line.compare(0, interfacesNamesPrefix.size(), interfacesNamesPrefix)) {
+        if (foundNetId && android::base::StartsWith(line, interfacesNamesPrefix)) {
             return line.substr(interfacesNamesPrefix.size());
         }
     }

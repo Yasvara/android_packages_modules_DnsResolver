@@ -47,6 +47,7 @@
 #include <sysutils/SocketClient.h>
 
 #include "DnsResolver.h"
+#include "DnsResolverService.h"
 #include "Experiments.h"
 #include "NetdPermissions.h"
 #include "OperationLimiter.h"
@@ -111,7 +112,9 @@ constexpr bool requestingUseLocalNameservers(unsigned flags) {
 }
 
 bool queryingViaTls(unsigned dns_netid) {
-    const auto privateDnsStatus = PrivateDnsConfiguration::getInstance().getStatus(dns_netid);
+    // TODO(b/507235686): Check all the configIds for the requested UID.
+    const auto privateDnsStatus =
+            PrivateDnsConfiguration::getInstance().getStatus(dns_netid, kLegacyConfigId);
     switch (privateDnsStatus.mode) {
         case PrivateDnsMode::OPPORTUNISTIC:
             return !privateDnsStatus.validatedServers().empty();
@@ -122,7 +125,7 @@ bool queryingViaTls(unsigned dns_netid) {
     }
 }
 
-bool hasPermissionToBypassPrivateDns(unsigned netid, uid_t uid) {
+bool hasPermissionToBypassPrivateDns(unsigned netid, uid_t uid, pid_t pid) {
     static_assert(AID_SYSTEM >= 0 && AID_SYSTEM < FIRST_APPLICATION_UID,
                   "Calls from AID_SYSTEM must not result in a permission check to avoid deadlock.");
     if (uid >= 0 && uid < FIRST_APPLICATION_UID) {
@@ -133,10 +136,12 @@ bool hasPermissionToBypassPrivateDns(unsigned netid, uid_t uid) {
         return true;
     }
 
+    auto callback = DnsResolverService::getInstance().getUnstableService().getCallback();
+
     for (const char* const permission :
          {PERM_CONNECTIVITY_USE_RESTRICTED_NETWORKS, PERM_NETWORK_BYPASS_PRIVATE_DNS,
           PERM_MAINLINE_NETWORK_STACK}) {
-        if (gResNetdCallbacks.check_calling_permission(permission)) {
+        if (checkCallingPermission(permission, pid, uid, callback.get())) {
             return true;
         }
     }
@@ -145,7 +150,7 @@ bool hasPermissionToBypassPrivateDns(unsigned netid, uid_t uid) {
 
 void maybeFixupNetContext(android_net_context* ctx, pid_t pid) {
     if (requestingUseLocalNameservers(ctx->flags) &&
-        !hasPermissionToBypassPrivateDns(ctx->dns_netid, ctx->uid)) {
+        !hasPermissionToBypassPrivateDns(ctx->dns_netid, ctx->uid, pid)) {
         // Not permitted; clear the flag.
         ctx->flags &= ~NET_CONTEXT_FLAG_USE_LOCAL_NAMESERVERS;
     }
@@ -189,17 +194,29 @@ int extractResNsendAnswers(std::span<const uint8_t> answer, int ipType,
         if (ns_parserr(&handle, ns_s_an, i, &rr) < 0) {
             continue;
         }
+        if (ipType != ns_rr_type(rr)) {
+            continue;
+        }
         const uint8_t* rdata = ns_rr_rdata(rr);
-        if (ipType == ns_t_a) {
-            sockaddr_in sin = {.sin_family = AF_INET};
-            memcpy(&sin.sin_addr, rdata, sizeof(sin.sin_addr));
-            addIpAddrWithinLimit(ip_addrs, (sockaddr*)&sin, sizeof(sin));
-            total_ip_addr_count++;
-        } else if (ipType == ns_t_aaaa) {
-            sockaddr_in6 sin6 = {.sin6_family = AF_INET6};
-            memcpy(&sin6.sin6_addr, rdata, sizeof(sin6.sin6_addr));
-            addIpAddrWithinLimit(ip_addrs, (sockaddr*)&sin6, sizeof(sin6));
-            total_ip_addr_count++;
+        switch (ipType) {
+            case ns_t_a:
+                if (ns_rr_rdlen(rr) == sizeof(in_addr)) {
+                    sockaddr_in sin = {.sin_family = AF_INET};
+                    memcpy(&sin.sin_addr, rdata, sizeof(sin.sin_addr));
+                    addIpAddrWithinLimit(ip_addrs, (sockaddr*)&sin, sizeof(sin));
+                    total_ip_addr_count++;
+                }
+                break;
+            case ns_t_aaaa:
+                if (ns_rr_rdlen(rr) == sizeof(in6_addr)) {
+                    sockaddr_in6 sin6 = {.sin6_family = AF_INET6};
+                    memcpy(&sin6.sin6_addr, rdata, sizeof(sin6.sin6_addr));
+                    addIpAddrWithinLimit(ip_addrs, (sockaddr*)&sin6, sizeof(sin6));
+                    total_ip_addr_count++;
+                }
+                break;
+            default:
+                break;
         }
     }
 
@@ -290,10 +307,10 @@ bool parseQuery(span<const uint8_t> msg, uint16_t* query_id, int* rr_type, std::
 
 // Note: Even if it returns PDM_OFF, it doesn't mean there's no DoT stats in the message
 // because Private DNS mode can change at any time.
-PrivateDnsModes getPrivateDnsModeForMetrics(uint32_t netId) {
+PrivateDnsModes getPrivateDnsModeForMetrics(uint32_t netId, unsigned configId) {
     // If the network `netId` doesn't exist, getStatus() sets the mode to PrivateDnsMode::OFF and
     // returns it. This is incorrect for the metrics. Consider returning PDM_UNKNOWN in such case.
-    return convertEnumType(PrivateDnsConfiguration::getInstance().getStatus(netId).mode);
+    return convertEnumType(PrivateDnsConfiguration::getInstance().getStatus(netId, configId).mode);
 }
 
 void initDnsEvent(NetworkDnsEventReported* event, const android_net_context& netContext) {
@@ -307,7 +324,9 @@ void initDnsEvent(NetworkDnsEventReported* event, const android_net_context& net
     //     resolv_res_nsend,res_nsend will do nothing special by the setting.
     event->set_hints_ai_flags(-1);
     event->set_res_nsend_flags(-1);
-    event->set_private_dns_modes(getPrivateDnsModeForMetrics(netContext.dns_netid));
+    // TODO(b/507235686): Check the private DNS mode for the requested UID.
+    event->set_private_dns_modes(
+            getPrivateDnsModeForMetrics(netContext.dns_netid, kLegacyConfigId));
 }
 
 // Return 0 if the event should not be logged.
@@ -339,12 +358,10 @@ void maybeLogQuery(int eventType, const android_net_context& netContext,
 
 void reportDnsEvent(int eventType, const android_net_context& netContext, int latencyUs,
                     int returnCode, NetworkDnsEventReported& event, const std::string& query_name,
-                    bool skipStats, const std::vector<std::string>& ip_addrs = {},
-                    int total_ip_addr_count = 0) {
+                    const std::vector<std::string>& ip_addrs = {}, int total_ip_addr_count = 0) {
     int32_t rate =
-            skipStats ? 0
-            : (query_name.ends_with(".local") && is_mdns_supported_network(netContext.dns_netid) &&
-               android::net::Experiments::getInstance()->getFlag("mdns_resolution", 1))
+            (query_name.ends_with(".local") && is_mdns_supported_network(netContext.dns_netid) &&
+             android::net::Experiments::getInstance()->getFlag("mdns_resolution", 1))
                     ? getDnsEventSubsamplingRate(netContext.dns_netid, returnCode, true)
                     : getDnsEventSubsamplingRate(netContext.dns_netid, returnCode, false);
 
@@ -890,7 +907,8 @@ void DnsProxyListener::GetAddrInfoHandler::run() {
     initDnsEvent(&event, mNetContext);
     const bool isUidBlocked = isUidNetworkingBlocked(mNetContext.uid, mNetContext.dns_netid);
     if (isUidBlocked) {
-        LOG(INFO) << "GetAddrInfoHandler::run: network access blocked";
+        LOG(INFO) << "GetAddrInfoHandler::run: network access blocked for uid "
+                  << mNetContext.uid << " dns_netid " << mNetContext.dns_netid;
         rv = EAI_FAIL;
     } else if (startQueryLimiter(uid)) {
         const char* host = mHost.starts_with('^') ? nullptr : mHost.c_str();
@@ -937,8 +955,10 @@ void DnsProxyListener::GetAddrInfoHandler::run() {
 
     std::vector<std::string> ip_addrs;
     const int total_ip_addr_count = extractGetAddrInfoAnswers(result, &ip_addrs);
-    reportDnsEvent(INetdEventListener::EVENT_GETADDRINFO, mNetContext, latencyUs, rv, event, mHost,
-                   isUidBlocked, ip_addrs, total_ip_addr_count);
+    if (!isUidBlocked) {
+        reportDnsEvent(INetdEventListener::EVENT_GETADDRINFO, mNetContext, latencyUs, rv, event,
+                       mHost, ip_addrs, total_ip_addr_count);
+    }
     freeaddrinfo(result);
 }
 
@@ -1105,7 +1125,8 @@ void DnsProxyListener::ResNSendHandler::run() {
     initDnsEvent(&event, mNetContext);
     const bool isUidBlocked = isUidNetworkingBlocked(mNetContext.uid, mNetContext.dns_netid);
     if (isUidBlocked) {
-        LOG(INFO) << "ResNSendHandler::run: network access blocked";
+        LOG(INFO) << "ResNSendHandler::run: network access blocked for uid "
+                  << mNetContext.uid << " dns_netid " << mNetContext.dns_netid;
         ansLen = -ECONNREFUSED;
     } else if (startQueryLimiter(uid)) {
         if (gResNetdCallbacks.evaluate_domain_name(mNetContext, rr_name.c_str())) {
@@ -1134,9 +1155,9 @@ void DnsProxyListener::ResNSendHandler::run() {
             PLOG(WARNING) << "ResNSendHandler::run: resnsend: failed to send errno to uid " << uid
                           << " pid " << mClient->getPid();
         }
-        if (rr_type == ns_t_a || rr_type == ns_t_aaaa) {
+        if (!isUidBlocked && (rr_type == ns_t_a || rr_type == ns_t_aaaa)) {
             reportDnsEvent(INetdEventListener::EVENT_RES_NSEND, mNetContext, latencyUs,
-                           resNSendToAiError(ansLen, rcode), event, rr_name, isUidBlocked);
+                           resNSendToAiError(ansLen, rcode), event, rr_name);
         }
         return;
     }
@@ -1166,8 +1187,8 @@ void DnsProxyListener::ResNSendHandler::run() {
         const int total_ip_addr_count =
                 extractResNsendAnswers(std::span(ansBuf.data(), ansLen), rr_type, &ip_addrs);
         reportDnsEvent(INetdEventListener::EVENT_RES_NSEND, mNetContext, latencyUs,
-                       resNSendToAiError(ansLen, rcode), event, rr_name, /*skipStats=*/false,
-                       ip_addrs, total_ip_addr_count);
+                       resNSendToAiError(ansLen, rcode), event, rr_name, ip_addrs,
+                       total_ip_addr_count);
     }
 }
 
@@ -1329,7 +1350,8 @@ void DnsProxyListener::GetHostByNameHandler::run() {
     initDnsEvent(&event, mNetContext);
     const bool isUidBlocked = isUidNetworkingBlocked(mNetContext.uid, mNetContext.dns_netid);
     if (isUidBlocked) {
-        LOG(INFO) << "GetHostByNameHandler::run: network access blocked";
+        LOG(INFO) << "GetHostByNameHandler::run: network access blocked for uid "
+                  << mNetContext.uid << " dns_netid " << mNetContext.dns_netid;
         rv = EAI_FAIL;
     } else if (startQueryLimiter(uid)) {
         const char* name = mName.starts_with('^') ? nullptr : mName.c_str();
@@ -1371,8 +1393,10 @@ void DnsProxyListener::GetHostByNameHandler::run() {
 
     std::vector<std::string> ip_addrs;
     const int total_ip_addr_count = extractGetHostByNameAnswers(hp, &ip_addrs);
-    reportDnsEvent(INetdEventListener::EVENT_GETHOSTBYNAME, mNetContext, latencyUs, rv, event,
-                   mName, isUidBlocked, ip_addrs, total_ip_addr_count);
+    if (!isUidBlocked) {
+        reportDnsEvent(INetdEventListener::EVENT_GETHOSTBYNAME, mNetContext, latencyUs, rv, event,
+                       mName, ip_addrs, total_ip_addr_count);
+    }
 }
 
 std::string DnsProxyListener::GetHostByNameHandler::threadName() {
@@ -1493,7 +1517,8 @@ void DnsProxyListener::GetHostByAddrHandler::run() {
 
     const bool isUidBlocked = isUidNetworkingBlocked(mNetContext.uid, mNetContext.dns_netid);
     if (isUidBlocked) {
-        LOG(INFO) << "GetHostByAddrHandler::run: network access blocked";
+        LOG(INFO) << "GetHostByAddrHandler::run: network access blocked for uid "
+                  << mNetContext.uid << " dns_netid " << mNetContext.dns_netid;
         rv = EAI_FAIL;
     } else if (startQueryLimiter(uid)) {
         // From Android U, evaluate_domain_name() is not only for OEM customization, but also tells
@@ -1538,8 +1563,10 @@ void DnsProxyListener::GetHostByAddrHandler::run() {
                       << " pid " << mClient->getPid();
     }
 
-    reportDnsEvent(INetdEventListener::EVENT_GETHOSTBYADDR, mNetContext, latencyUs, rv, event,
-                   (hp && hp->h_name) ? hp->h_name : "null", isUidBlocked, {}, 0);
+    if (!isUidBlocked) {
+        reportDnsEvent(INetdEventListener::EVENT_GETHOSTBYADDR, mNetContext, latencyUs, rv, event,
+                       (hp && hp->h_name) ? hp->h_name : "null", {}, 0);
+    }
 }
 
 std::string DnsProxyListener::GetHostByAddrHandler::threadName() {

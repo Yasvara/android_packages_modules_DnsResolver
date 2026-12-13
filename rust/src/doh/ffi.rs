@@ -16,10 +16,10 @@
 
 //! C API for the DoH backend for the Android DnsResolver module.
 
-use crate::doh::boot_time::{timeout, BootTime, Duration};
+use crate::doh::boot_time::{BootTime, Duration, timeout};
 use crate::doh::dispatcher::{Command, Dispatcher, Response, ServerInfo};
-use crate::doh::network::{SocketTagger, ValidationReporter};
-use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
+use crate::doh::server::{SocketTagger, ValidationReporter};
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures::FutureExt;
 use libc::{c_char, size_t, ssize_t};
 use log::{error, warn};
@@ -35,8 +35,13 @@ use tokio::sync::oneshot;
 use tokio::task;
 use url::Url;
 
-pub type ValidationCallback =
-    unsafe extern "C" fn(net_id: u32, success: bool, ip_addr: *const c_char, host: *const c_char);
+pub type ValidationCallback = unsafe extern "C" fn(
+    net_id: u32,
+    config_id: u32,
+    success: bool,
+    ip_addr: *const c_char,
+    host: *const c_char,
+);
 pub type TagSocketCallback = extern "C" fn(sock: RawFd);
 
 #[repr(C)]
@@ -61,10 +66,11 @@ fn wrap_validation_callback(validation_fn: ValidationCallback) -> ValidationRepo
                 }
             };
             let netd_id = info.net_id;
+            let config_id = info.config_id;
             // SAFETY: The string pointers are obtained from `CString`, so they must be valid C
             // strings.
             task::spawn_blocking(move || unsafe {
-                validation_fn(netd_id, success, ip_addr.as_ptr(), domain.as_ptr())
+                validation_fn(netd_id, config_id, success, ip_addr.as_ptr(), domain.as_ptr())
             })
             .await
             .unwrap_or_else(|e| warn!("Validation function task failed: {e}"))
@@ -133,7 +139,7 @@ fn level_from_u32(level: u32) -> Option<log::LevelFilter> {
 /// Performs static initialization for android logger.
 /// If an invalid level is passed, defaults to logging errors only.
 /// If called more than once, it will have no effect on subsequent calls.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn doh_init_logger(level: u32) {
     let log_level = level_from_u32(level).unwrap_or(log::LevelFilter::Error);
     android_logger::init_once(android_logger::Config::default().with_max_level(log_level));
@@ -141,7 +147,7 @@ pub extern "C" fn doh_init_logger(level: u32) {
 
 /// Set the log level.
 /// If an invalid level is passed, defaults to logging errors only.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn doh_set_log_level(level: u32) {
     let level_filter = level_from_u32(level).unwrap_or(log::LevelFilter::Error);
     log::set_max_level(level_filter);
@@ -149,7 +155,7 @@ pub extern "C" fn doh_set_log_level(level: u32) {
 
 /// Performs the initialization for the DoH engine.
 /// Creates and returns a DoH engine instance.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn doh_dispatcher_new(
     validation_fn: ValidationCallback,
     tag_socket_fn: TagSocketCallback,
@@ -172,7 +178,7 @@ pub extern "C" fn doh_dispatcher_new(
 ///
 /// `doh` must be a non-null pointer previously created by `doh_dispatcher_new()`
 /// and not yet deleted by `doh_dispatcher_delete()`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn doh_dispatcher_delete(doh: *mut DohDispatcher) {
     // SAFETY: The caller guarantees that `doh` was created by `doh_dispatcher_new` (which does so
     // using `Box::into_raw`), and that it hasn't yet been deleted by this function.
@@ -185,10 +191,11 @@ pub unsafe extern "C" fn doh_dispatcher_delete(doh: *mut DohDispatcher) {
 /// `doh` must be a non-null pointer previously created by `doh_dispatcher_new()`
 /// and not yet deleted by `doh_dispatcher_delete()`.
 /// `url`, `domain`, `ip_addr`, `cert_path` are null terminated strings.
-#[no_mangle]
-pub unsafe extern "C" fn doh_net_new(
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn doh_server_new(
     doh: &DohDispatcher,
     net_id: u32,
+    config_id: u32,
     url: *const c_char,
     domain: *const c_char,
     ip_addr: *const c_char,
@@ -237,6 +244,7 @@ pub unsafe extern "C" fn doh_net_new(
     let cmd = Command::Probe {
         info: ServerInfo {
             net_id,
+            config_id,
             url,
             peer_addr: SocketAddr::new(ip_addr, DOH_PORT),
             domain,
@@ -257,18 +265,19 @@ pub unsafe extern "C" fn doh_net_new(
     0
 }
 
-/// Sends a DNS query via the network associated to the given |net_id| and waits for the response.
-/// The return code should be either one of the public constant DOH_RESULT_* to indicate the error
-/// or the size of the answer.
+/// Sends a DNS query via the server associated to the given |net_id, config_id| and waits for the
+/// response. The return code should be either one of the public constant DOH_RESULT_* to indicate
+/// the error or the size of the answer.
 /// # Safety
 /// `doh` must be a non-null pointer previously created by `doh_dispatcher_new()`
 /// and not yet deleted by `doh_dispatcher_delete()`.
 /// `dns_query` must point to a buffer at least `dns_query_len` in size.
 /// `response` must point to a buffer at least `response_len` in size.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn doh_query(
     doh: &DohDispatcher,
     net_id: u32,
+    config_id: u32,
     dns_query: *mut u8,
     dns_query_len: size_t,
     response: *mut u8,
@@ -284,6 +293,7 @@ pub unsafe extern "C" fn doh_query(
     if let Some(expired_time) = BootTime::now().checked_add(t) {
         let cmd = Command::Query {
             net_id,
+            config_id,
             base64_query: BASE64_URL_SAFE_NO_PAD.encode(q),
             expired_time,
             resp: resp_tx,
@@ -298,49 +308,51 @@ pub unsafe extern "C" fn doh_query(
         return DOH_RESULT_CAN_NOT_SEND;
     }
 
-    if let Ok(rt) = Builder::new_current_thread().enable_all().build() {
-        let local = task::LocalSet::new();
-        match local.block_on(&rt, async { timeout(t, resp_rx).await }) {
-            Ok(v) => match v {
+    match Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => {
+            let local = task::LocalSet::new();
+            match local.block_on(&rt, async { timeout(t, resp_rx).await }) {
                 Ok(v) => match v {
-                    Response::Success { answer } => {
-                        if answer.len() > response_len || answer.len() > isize::MAX as usize {
-                            return DOH_RESULT_INTERNAL_ERROR;
+                    Ok(v) => match v {
+                        Response::Success { answer } => {
+                            if answer.len() > response_len || answer.len() > isize::MAX as usize {
+                                return DOH_RESULT_INTERNAL_ERROR;
+                            }
+                            // SAFETY: The caller guarantees that response points to a valid buffer at
+                            // least `response_len` long, and we just checked that `answer.len()` is no
+                            // longer than `response_len`.
+                            let response =
+                                unsafe { slice::from_raw_parts_mut(response, answer.len()) };
+                            response.copy_from_slice(&answer);
+                            answer.len() as ssize_t
                         }
-                        // SAFETY: The caller guarantees that response points to a valid buffer at
-                        // least `response_len` long, and we just checked that `answer.len()` is no
-                        // longer than `response_len`.
-                        let response = unsafe { slice::from_raw_parts_mut(response, answer.len()) };
-                        response.copy_from_slice(&answer);
-                        answer.len() as ssize_t
-                    }
-                    rsp => {
-                        error!("Non-successful response: {rsp:?}");
+                        rsp => {
+                            error!("Non-successful response: {rsp:?}");
+                            DOH_RESULT_CAN_NOT_SEND
+                        }
+                    },
+                    Err(e) => {
+                        error!("no result {e}");
                         DOH_RESULT_CAN_NOT_SEND
                     }
                 },
                 Err(e) => {
-                    error!("no result {e}");
-                    DOH_RESULT_CAN_NOT_SEND
+                    error!("timeout: {e}");
+                    DOH_RESULT_TIMEOUT
                 }
-            },
-            Err(e) => {
-                error!("timeout: {e}");
-                DOH_RESULT_TIMEOUT
             }
         }
-    } else {
-        DOH_RESULT_CAN_NOT_SEND
+        _ => DOH_RESULT_CAN_NOT_SEND,
     }
 }
 
-/// Clears the DoH servers associated with the given |netid|.
+/// Clears the DoH servers associated with the given |netid, config_id|.
 /// # Safety
 /// `doh` must be a non-null pointer previously created by `doh_dispatcher_new()`
 /// and not yet deleted by `doh_dispatcher_delete()`.
-#[no_mangle]
-pub extern "C" fn doh_net_delete(doh: &DohDispatcher, net_id: u32) {
-    if let Err(e) = doh.lock().send_cmd(Command::Clear { net_id }) {
+#[unsafe(no_mangle)]
+pub extern "C" fn doh_server_delete(doh: &DohDispatcher, net_id: u32, config_id: u32) {
+    if let Err(e) = doh.lock().send_cmd(Command::Clear { net_id, config_id }) {
         error!("Failed to send the query: {e:?}");
     }
 }
@@ -350,11 +362,13 @@ mod tests {
     use super::*;
 
     const TEST_NET_ID: u32 = 50;
+    const TEST_CONFIG_ID: u32 = 1;
     const LOOPBACK_ADDR: &str = "127.0.0.1:443";
     const LOCALHOST_URL: &str = "https://mylocal.com/dns-query";
 
     unsafe extern "C" fn success_cb(
         net_id: u32,
+        config_id: u32,
         success: bool,
         ip_addr: *const c_char,
         host: *const c_char,
@@ -362,12 +376,13 @@ mod tests {
         assert!(success);
         // SAFETY: The caller guarantees that ip_addr and host are valid nul-terminated C strings.
         unsafe {
-            assert_validation_info(net_id, ip_addr, host);
+            assert_validation_info(net_id, config_id, ip_addr, host);
         }
     }
 
     unsafe extern "C" fn fail_cb(
         net_id: u32,
+        config_id: u32,
         success: bool,
         ip_addr: *const c_char,
         host: *const c_char,
@@ -375,14 +390,20 @@ mod tests {
         assert!(!success);
         // SAFETY: The caller guarantees that ip_addr and host are valid nul-terminated C strings.
         unsafe {
-            assert_validation_info(net_id, ip_addr, host);
+            assert_validation_info(net_id, config_id, ip_addr, host);
         }
     }
 
     // # Safety
     // `ip_addr`, `host` are null terminated strings
-    unsafe fn assert_validation_info(net_id: u32, ip_addr: *const c_char, host: *const c_char) {
+    unsafe fn assert_validation_info(
+        net_id: u32,
+        config_id: u32,
+        ip_addr: *const c_char,
+        host: *const c_char,
+    ) {
         assert_eq!(net_id, TEST_NET_ID);
+        assert_eq!(config_id, TEST_CONFIG_ID);
         // SAFETY: The caller guarantees that `ip_addr` is a valid nul-terminated C string.
         let ip_addr = unsafe { std::ffi::CStr::from_ptr(ip_addr) }.to_str().unwrap();
         let expected_addr: SocketAddr = LOOPBACK_ADDR.parse().unwrap();
@@ -396,6 +417,7 @@ mod tests {
     async fn wrap_validation_callback_converts_correctly() {
         let info = ServerInfo {
             net_id: TEST_NET_ID,
+            config_id: TEST_CONFIG_ID,
             url: Url::parse(LOCALHOST_URL).unwrap(),
             peer_addr: LOOPBACK_ADDR.parse().unwrap(),
             domain: None,

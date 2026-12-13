@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "rust/cxx.h"
@@ -25,32 +24,34 @@
 namespace android {
 namespace net {
 namespace dns_proxy_ffi {
-// The DnsMarkCallback implementation must be thread-safe as it is passed
+// The GetDnsMarkCallback implementation must be thread-safe as it is passed
 // between threads, and may be concurrently accessed.
-using DnsMarkCallback = std::function<uint32_t(uint32_t netId, uint32_t uid)>;
-// The NameServersCallback implementation must be thread-safe as it is passed
+using GetDnsMarkCallback = std::function<uint32_t(uint32_t netId, uint32_t uid)>;
+// The GetNameServersCallback implementation must be thread-safe as it is passed
 // between threads, and may be concurrently accessed.
-using NameServersCallback =
+using GetNameServersCallback =
         std::function<std::unique_ptr<std::vector<std::string>>(uint32_t netId)>;
 
-struct OpaqueServer;
+struct FfiServer;
 
-// Thread-safety: The Rust DnsProxyServer implementation is both Send and Sync and should thus be
-// safe to be accessed from multiple threads.
+// Thread-safety: All access to FfiServer is completely thread-safe.
 class DnsProxy {
   public:
-    // Default constructor depending on DnsResolver global variables.
-    DnsProxy();
-    DnsProxy(DnsMarkCallback&& dnsMarkCallback, NameServersCallback&& nameServersCallback);
-
+    explicit DnsProxy(uint16_t port);
     DnsProxy(DnsProxy const&) = delete;
     void operator=(DnsProxy const&) = delete;
 
+    int enable();
+    int disable();
+    bool isProxyEnabled() const;
     int configureDnsForwarding(uint32_t ifindex, uint32_t netid, uint32_t uid);
     int stopDnsForwarding(uint32_t ifindex);
+#if defined(DNS_PROXY_FFI_TEST)
+    int panicForTest();
+#endif
 
   private:
-    rust::Box<OpaqueServer> mServer;
+    rust::Box<FfiServer> mServer;
 };
 }  // namespace dns_proxy_ffi
 }  // namespace net
