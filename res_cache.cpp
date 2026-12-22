@@ -36,6 +36,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #include <algorithm>
 #include <mutex>
 #include <set>
@@ -452,18 +455,53 @@ static int _dnsPacket_checkQuery(DnsPacket* packet) {
  ** BEEN SUCCESFULLY CHECKED.
  **/
 
-/* use 32-bit FNV hash function */
-#define FNV_MULT 16777619U
+/* use ARM64 hardware CRC32C when available, falling back to 32-bit FNV-1a */
 #define FNV_BASIS 2166136261U
+#if !defined(__ARM_FEATURE_CRC32)
+#define FNV_MULT 16777619U
+#endif
 
 static unsigned _dnsPacket_hashBytes(DnsPacket* packet, int numBytes, unsigned hash) {
     const uint8_t* p = packet->cursor;
     const uint8_t* end = packet->end;
 
+#if defined(__ARM_FEATURE_CRC32)
+    if (numBytes > 0 && p < end) {
+        size_t avail = static_cast<size_t>(end - p);
+        size_t n = static_cast<size_t>(numBytes) < avail ? static_cast<size_t>(numBytes) : avail;
+        uint32_t crc = hash;
+        while (n >= 8) {
+            uint64_t v;
+            memcpy(&v, p, sizeof(v));
+            crc = __crc32cd(crc, v);
+            p += 8;
+            n -= 8;
+        }
+        if (n >= 4) {
+            uint32_t v;
+            memcpy(&v, p, sizeof(v));
+            crc = __crc32cw(crc, v);
+            p += 4;
+            n -= 4;
+        }
+        if (n >= 2) {
+            uint16_t v;
+            memcpy(&v, p, sizeof(v));
+            crc = __crc32ch(crc, v);
+            p += 2;
+            n -= 2;
+        }
+        if (n > 0) {
+            crc = __crc32cb(crc, *p++);
+        }
+        hash = crc;
+    }
+#else
     while (numBytes > 0 && p < end) {
         hash = hash * FNV_MULT ^ *p++;
         numBytes--;
     }
+#endif
     packet->cursor = p;
     return hash;
 }
@@ -494,7 +532,11 @@ static unsigned _dnsPacket_hashQName(DnsPacket* packet, unsigned hash) {
         while (c > 0) {
             uint8_t ch = *p++;
             ch = res_tolower(ch);
+#if defined(__ARM_FEATURE_CRC32)
+            hash = __crc32cb(hash, ch);
+#else
             hash = hash * FNV_MULT ^ ch;
+#endif
             c--;
         }
     }
@@ -532,7 +574,11 @@ static unsigned _dnsPacket_hashQuery(DnsPacket* packet) {
      * between answers for recursive and non-recursive
      * queries.
      */
+#if defined(__ARM_FEATURE_CRC32)
+    hash = __crc32cb(hash, packet->base[2] & 1);
+#else
     hash = hash * FNV_MULT ^ (packet->base[2] & 1);
+#endif
 
     /* mark the first header byte as processed */
     _dnsPacket_skip(packet, 1);
